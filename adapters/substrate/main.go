@@ -1,19 +1,28 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
+	"os/signal"
+	"slices"
 	"strings"
+	"sync"
+	"syscall"
+	"time"
 
 	"github.com/jomcgi-org/ate-mesh/proto/mesh/v1"
+	"github.com/jomcgi-org/ate-mesh/proto/substrate/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -95,7 +104,7 @@ func callerAuth(addr net.Addr, token string, live, dev bool) (grpc.UnaryServerIn
 	if token == "" {
 		tcp, ok := addr.(*net.TCPAddr)
 		if live || (!dev && (!ok || !tcp.IP.IsLoopback())) {
-			return nil, fmt.Errorf("live backend or non-loopback listener requires --auth-token or MESH_ADAPTER_AUTH_TOKEN")
+			return nil, fmt.Errorf("live backend or non-loopback listener requires --auth-token or MESH_ADAPTER_AUTH_TOKEN; a live backend also accepts --tls-ca")
 		}
 		return nil, nil
 	}
@@ -112,6 +121,74 @@ func callerAuth(addr net.Addr, token string, live, dev bool) (grpc.UnaryServerIn
 	}, nil
 }
 
+// inboundAuth accepts client certificates alone for a live backend. The TLS
+// layer then refuses a caller without one.
+func inboundAuth(addr net.Addr, o *options) (grpc.UnaryServerInterceptor, error) {
+	if o.live && o.authToken == "" && o.tlsCA != "" {
+		return nil, nil
+	}
+	return callerAuth(addr, o.authToken, o.live, o.dev || o.fixture != "")
+}
+
+// tlsReloader reads the server certificate and client CA bundle again for each
+// connection, so their rotation needs no restart.
+type tlsReloader struct {
+	certFile, keyFile, caFile string
+
+	mu                     sync.Mutex
+	certPEM, keyPEM, caPEM []byte
+	config                 *tls.Config
+}
+
+func (r *tlsReloader) reload() (*tls.Config, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	certPEM, err := os.ReadFile(r.certFile)
+	if err != nil {
+		return nil, fmt.Errorf("read -tls-cert: %w", err)
+	}
+	keyPEM, err := os.ReadFile(r.keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("read -tls-key: %w", err)
+	}
+	var caPEM []byte
+	if r.caFile != "" {
+		if caPEM, err = os.ReadFile(r.caFile); err != nil {
+			return nil, fmt.Errorf("read -tls-ca: %w", err)
+		}
+	}
+	if r.config != nil && bytes.Equal(certPEM, r.certPEM) && bytes.Equal(keyPEM, r.keyPEM) && bytes.Equal(caPEM, r.caPEM) {
+		return r.config, nil
+	}
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("load the server certificate: %w", err)
+	}
+	config := &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
+	if r.caFile != "" {
+		config.ClientCAs = x509.NewCertPool()
+		if !config.ClientCAs.AppendCertsFromPEM(caPEM) {
+			return nil, fmt.Errorf("no client CA certificates in -tls-ca")
+		}
+		config.ClientAuth = tls.RequireAndVerifyClientCert
+	}
+	r.certPEM, r.keyPEM, r.caPEM, r.config = certPEM, keyPEM, caPEM, config
+	return config, nil
+}
+
+// configForClient keeps the last valid files, because a rotation can briefly
+// show a certificate without its key.
+func (r *tlsReloader) configForClient(*tls.ClientHelloInfo) (*tls.Config, error) {
+	config, err := r.reload()
+	if err == nil {
+		return config, nil
+	}
+	log.Printf("TLS reload failed; keeping the previous files: %v", err)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.config, nil
+}
+
 func newRPCServer(auth grpc.UnaryServerInterceptor, certFile, keyFile, caFile string) (*grpc.Server, error) {
 	interceptor := grpc.UnaryInterceptor(auth)
 	if certFile == "" && keyFile == "" && caFile == "" {
@@ -120,23 +197,11 @@ func newRPCServer(auth grpc.UnaryServerInterceptor, certFile, keyFile, caFile st
 	if certFile == "" || keyFile == "" {
 		return nil, fmt.Errorf("TLS requires both -tls-cert and -tls-key")
 	}
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
-	if err != nil {
+	reloader := &tlsReloader{certFile: certFile, keyFile: keyFile, caFile: caFile}
+	if _, err := reloader.reload(); err != nil {
 		return nil, err
 	}
-	config := &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
-	if caFile != "" {
-		pem, err := os.ReadFile(caFile)
-		if err != nil {
-			return nil, err
-		}
-		config.ClientCAs = x509.NewCertPool()
-		if !config.ClientCAs.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("no client CA certificates in -tls-ca")
-		}
-		config.ClientAuth = tls.RequireAndVerifyClientCert
-	}
-	creds := credentials.NewTLS(config)
+	creds := credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12, GetConfigForClient: reloader.configForClient})
 	return grpc.NewServer(interceptor, grpc.Creds(creds)), nil
 }
 
@@ -159,73 +224,258 @@ func dialMeter(endpoint, caFile, serverName string) (*grpc.ClientConn, error) {
 	return grpc.NewClient(endpoint, grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)))
 }
 
-func main() {
-	cert := flag.String("tls-cert", "", "gRPC server certificate chain (PEM)")
-	key := flag.String("tls-key", "", "gRPC server private key (PEM)")
-	ca := flag.String("tls-ca", "", "require client certificates signed by this CA bundle (PEM)")
-	authToken := flag.String("auth-token", "", "caller bearer token (defaults to MESH_ADAPTER_AUTH_TOKEN)")
-	dev := flag.Bool("allow-insecure-local", false, "allow unauthenticated in-memory development listeners")
-	listen := flag.String("listen", "127.0.0.1:0", "TCP address for the gRPC server")
-	path := flag.String("fixture", "", "JSON fixture file (defaults to local example)")
-	api := flag.String("api-url", "", "Substrate API base URL")
-	router := flag.String("router-base-url", "", "runtime router base URL")
-	tenant := flag.String("tenant-id", "", "tenant served by this adapter")
-	tokenEnv := flag.String("api-token-env", "", "optional environment variable with the API bearer token")
-	apiCA := flag.String("api-tls-ca", "", "PEM CA bundle for --api-url (default system roots)")
-	meter := flag.String("meter-endpoint", "", "TLS gRPC meter target (host:port) for trusted JSON samples on stdin")
-	meterCA := flag.String("meter-tls-ca", "", "CA bundle (PEM) for -meter-endpoint (default system roots)")
-	meterServerName := flag.String("meter-tls-server-name", "", "TLS server name override for -meter-endpoint")
-	flag.Parse()
-	if *authToken == "" {
-		*authToken = os.Getenv("MESH_ADAPTER_AUTH_TOKEN")
+// options holds the flags of the adapter. live selects the ATE backend instead
+// of the fixture.
+type options struct {
+	tlsCert, tlsKey, tlsCA string
+	authToken, listen      string
+	dev                    bool
+	fixture                string
+
+	live     bool
+	backend  ateConfig
+	ate      ateClientOptions
+	jwt      actorJWTOptions
+	services kubeServiceVerifierConfig
+
+	meterEndpoint, meterCA, meterServerName, meterToken string
+}
+
+// fixtureFlags also apply without a live backend. Any other flag selects one.
+var fixtureFlags = []string{"tls-cert", "tls-key", "tls-ca", "auth-token", "allow-insecure-local", "listen", "fixture"}
+
+func parseOptions(args []string, getenv func(string) string, stderr io.Writer) (*options, error) {
+	o := &options{}
+	fs := flag.NewFlagSet("substrate-adapter", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	// env defines a live flag that falls back to a variable.
+	env := func(p *string, name, variable, usage string) {
+		value := getenv(variable)
+		o.live = o.live || value != ""
+		fs.StringVar(p, name, value, usage+" (env "+variable+")")
 	}
-	liveBackend := *api != "" || *router != "" || *tenant != "" || *tokenEnv != "" || *apiCA != "" || *meter != ""
-	listener, err := net.Listen("tcp", *listen)
-	if err != nil {
-		log.Fatal(err)
+
+	fs.StringVar(&o.tlsCert, "tls-cert", "", "gRPC server certificate chain (PEM)")
+	fs.StringVar(&o.tlsKey, "tls-key", "", "gRPC server private key (PEM)")
+	fs.StringVar(&o.tlsCA, "tls-ca", "", "require client certificates signed by this CA bundle (PEM)")
+	fs.StringVar(&o.authToken, "auth-token", "", "caller bearer token (defaults to MESH_ADAPTER_AUTH_TOKEN)")
+	fs.BoolVar(&o.dev, "allow-insecure-local", false, "allow unauthenticated in-memory development listeners")
+	fs.StringVar(&o.listen, "listen", "127.0.0.1:0", "TCP address for the gRPC server")
+	fs.StringVar(&o.fixture, "fixture", "", "JSON fixture file (defaults to local example)")
+
+	env(&o.ate.addr, "ate-api-addr", "ATE_API_ADDR", "ATE control gRPC target, for example dns:///api.ate-system.svc:443")
+	env(&o.ate.caFile, "ate-api-ca-file", "ATE_API_CA_FILE", "CA bundle (PEM) of the ATE API; default system roots")
+	env(&o.ate.serverName, "ate-api-server-name", "ATE_API_SERVER_NAME", "TLS server name of the ATE API; default target host")
+	fs.StringVar(&o.ate.certFile, "ate-api-tls-cert", "", "client certificate chain (PEM) for the ATE API")
+	fs.StringVar(&o.ate.keyFile, "ate-api-tls-key", "", "client private key (PEM) for the ATE API")
+	env(&o.ate.tokenFile, "ate-api-token-file", "ATE_API_TOKEN_FILE", "ServiceAccount token file for the ATE API, read on each call")
+	tokenEnv := fs.String("ate-api-token-env", "", "name of a variable with a static bearer token for the ATE API")
+	fs.BoolVar(&o.ate.previewAllowed, "ate-preview-allowed", false, "send ate-preview-allowed: true to the ATE API")
+	preconditions := fs.Bool("ate-preconditions", true, "send version and UID preconditions on resume and suspend; ATE v1.0 needs false")
+
+	fs.StringVar(&o.backend.TenantID, "tenant-id", "", "tenant served by this adapter")
+	env(&o.backend.RouterBaseURL, "router-base-url", "ATENET_ROUTER_URL", "atenet-router base URL")
+	fs.StringVar(&o.backend.RouterMode, "router-mode", "header", "select the actor by ate-target-actor header or by UID in the path (header, path)")
+	zones := fs.String("zone-map", "{}", "JSON object mapping atespaces to zones")
+	admins := fs.String("human-admin-zones", humanZone, "comma-separated human-only policy zones")
+	templates := fs.String("template-map", "{}", `JSON object mapping zones to {"atespace":"...","name":"..."}`)
+	egress := fs.String("egress-policy-map", "{}", "JSON object mapping zones to the protojson ATE EgressPolicy of their template actors")
+	fs.StringVar(&o.backend.ClusterDomain, "cluster-domain", defaultClusterDomain, "Kubernetes DNS domain appended to .svc hostnames in egress policies")
+	fs.DurationVar(&o.backend.ResumeRetryTimeout, "resume-retry-timeout", defaultResumeRetryTimeout, "how long one resume waits for a worker")
+
+	env(&o.jwt.Issuer, "jwt-issuer", "ACTOR_JWT_ISSUER", "actor JWT issuer")
+	env(&o.jwt.Audience, "jwt-audience", "ACTOR_JWT_AUDIENCE", "actor JWT audience")
+	env(&o.jwt.JWKSURL, "jwt-jwks-url", "ACTOR_JWT_JWKS_URL", "actor JWT key set URL; default OIDC discovery at the issuer")
+	env(&o.jwt.CAFile, "jwt-ca-file", "ACTOR_JWT_CA_FILE", "CA bundle (PEM) of the key server; default system roots")
+	algs := fs.String("jwt-allowed-algs", "", "comma-separated actor JWT algorithms, for example ML-DSA-65,ES256; default all supported")
+
+	callers := fs.String("service-callers", "{}", "JSON object mapping namespace/serviceaccount to zones")
+	fs.StringVar(&o.services.audience, "service-token-audience", "", "audience of the ServiceAccount tokens of service callers")
+	fs.StringVar(&o.services.url, "kube-tokenreview-url", "", "Kubernetes TokenReview API URL")
+	fs.StringVar(&o.services.caFile, "kube-ca", "", "CA bundle (PEM) of the Kubernetes API")
+	fs.StringVar(&o.services.bearerFile, "kube-bearer-file", "", "token file for the Kubernetes API, read on each call")
+
+	fs.StringVar(&o.meterEndpoint, "meter-endpoint", "", "TLS gRPC meter target (host:port) for trusted JSON samples on stdin")
+	fs.StringVar(&o.meterCA, "meter-tls-ca", "", "CA bundle (PEM) for -meter-endpoint (default system roots)")
+	fs.StringVar(&o.meterServerName, "meter-tls-server-name", "", "TLS server name override for -meter-endpoint")
+	if err := fs.Parse(args); err != nil {
+		return nil, err
 	}
-	auth, err := callerAuth(listener.Addr(), *authToken, liveBackend, *dev || *path != "")
-	if err != nil {
-		log.Fatal(err)
+	fs.Visit(func(f *flag.Flag) { o.live = o.live || !slices.Contains(fixtureFlags, f.Name) })
+	if o.authToken == "" {
+		o.authToken = getenv("MESH_ADAPTER_AUTH_TOKEN")
 	}
-	rpc, err := newRPCServer(auth, *cert, *key, *ca)
-	if err != nil {
-		log.Fatal(err)
+	if !o.live {
+		return o, nil
 	}
-	var adapter adapterServer
-	if !liveBackend {
-		adapter, err = loadServer(*path)
-	} else if *path != "" {
-		log.Fatal("cannot combine a fixture with live API settings")
-	} else {
-		var live *httpBackend
-		live, err = newHTTPBackend(*api, *router, *tenant, *tokenEnv, *apiCA)
-		adapter = live
-		if err == nil && *meter != "" {
-			meterToken := os.Getenv("MESH_METER_AUTH_TOKEN")
-			if meterToken == "" || strings.ContainsAny(meterToken, " \t\r\n") {
-				log.Fatal("--meter-endpoint requires a valid MESH_METER_AUTH_TOKEN")
-			}
-			conn, dialErr := dialMeter(*meter, *meterCA, *meterServerName)
-			if dialErr != nil {
-				log.Fatalf("invalid meter endpoint: %v", dialErr)
-			}
-			defer conn.Close()
-			go func() {
-				ctx := metadata.AppendToOutgoingContext(context.Background(), "authorization", "Bearer "+meterToken)
-				if err := live.streamComputeSamples(ctx, os.Stdin, meshv1.NewMeterServiceClient(conn)); err != nil {
-					log.Printf("compute sample stream stopped (%s)", status.Code(err))
-				}
-			}()
+
+	if o.fixture != "" {
+		return nil, errors.New("cannot combine a fixture with live API settings")
+	}
+	for _, required := range [][2]string{
+		{"ate-api-addr", o.ate.addr}, {"tenant-id", o.backend.TenantID}, {"router-base-url", o.backend.RouterBaseURL},
+		{"jwt-issuer", o.jwt.Issuer}, {"jwt-audience", o.jwt.Audience},
+	} {
+		if required[1] == "" {
+			return nil, fmt.Errorf("a live backend requires --%s", required[0])
 		}
 	}
+	o.backend.OmitPreconditions = !*preconditions
+	o.backend.HumanAdminZones = splitList(*admins)
+	if o.jwt.AllowedAlgs = splitList(*algs); *algs != "" && len(o.jwt.AllowedAlgs) == 0 {
+		return nil, errors.New("--jwt-allowed-algs names no algorithm")
+	}
+	for name, target := range map[string]struct {
+		raw string
+		out any
+	}{
+		"zone-map":        {*zones, &o.backend.ZoneMap},
+		"service-callers": {*callers, &o.backend.ServiceCallers},
+		"template-map":    {*templates, &o.backend.TemplateMap},
+	} {
+		if err := decodeStrict(target.raw, target.out); err != nil {
+			return nil, fmt.Errorf("invalid --%s: %w", name, err)
+		}
+	}
+	policies, err := parseEgressPolicyMap(*egress)
 	if err != nil {
-		log.Fatal(err)
+		return nil, fmt.Errorf("invalid --egress-policy-map: %w", err)
+	}
+	o.backend.EgressPolicyMap = policies
+	o.services.allowed = o.backend.ServiceCallers
+	if *tokenEnv != "" {
+		if o.ate.token = strings.TrimSpace(getenv(*tokenEnv)); o.ate.token == "" || strings.ContainsAny(o.ate.token, " \t\r\n") {
+			return nil, errors.New("the variable of --ate-api-token-env does not hold a bearer token")
+		}
+	}
+	if o.meterEndpoint != "" {
+		if o.meterToken = getenv("MESH_METER_AUTH_TOKEN"); o.meterToken == "" || strings.ContainsAny(o.meterToken, " \t\r\n") {
+			return nil, errors.New("--meter-endpoint requires a valid MESH_METER_AUTH_TOKEN")
+		}
+	}
+	return o, nil
+}
+
+func splitList(raw string) []string {
+	var list []string
+	for item := range strings.SplitSeq(raw, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			list = append(list, item)
+		}
+	}
+	return list
+}
+
+func decodeStrict(raw string, out any) error {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(out); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("unexpected data after the JSON object")
+	}
+	return nil
+}
+
+// newLiveBackend connects to ATE and starts the background work of the
+// backend, which ends with ctx.
+func newLiveBackend(ctx context.Context, o *options, stdin io.Reader) (*ateBackend, error) {
+	verifier, err := newActorJWTVerifier(o.jwt)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := dialATE(o.ate)
+	if err != nil {
+		return nil, err
+	}
+	b, err := newATEBackend(o.backend, ateapi.NewControlClient(conn), verifier)
+	if err != nil {
+		return nil, err
+	}
+	if len(o.backend.ServiceCallers) > 0 {
+		if b.serviceVerifier, err = newKubeServiceVerifier(o.services); err != nil {
+			return nil, err
+		}
+	}
+	if o.meterEndpoint != "" {
+		meterConn, err := dialMeter(o.meterEndpoint, o.meterCA, o.meterServerName)
+		if err != nil {
+			return nil, fmt.Errorf("invalid meter endpoint: %w", err)
+		}
+		meter := &computeMeter{tenant: o.backend.TenantID, client: meshv1.NewMeterServiceClient(meterConn)}
+		go func() {
+			ctx := metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+o.meterToken)
+			if err := meter.streamComputeSamples(ctx, stdin); err != nil && ctx.Err() == nil {
+				log.Printf("compute sample stream stopped (%s)", status.Code(err))
+			}
+		}()
+	}
+	go verifier.Run(ctx)
+	return b, nil
+}
+
+// drainTimeout is below the 30 s that Kubernetes gives a pod to stop. A shared
+// resume can outlive it, and the caller then tries again on another adapter.
+const drainTimeout = 10 * time.Second
+
+// serve runs the gRPC server until ctx ends, and then drains it.
+func serve(ctx context.Context, rpc *grpc.Server, listener net.Listener, drain time.Duration) error {
+	done := make(chan error, 1)
+	go func() { done <- rpc.Serve(listener) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		force := time.AfterFunc(drain, rpc.Stop)
+		defer force.Stop()
+		rpc.GracefulStop()
+		return nil
+	}
+}
+
+func run(ctx context.Context, o *options, stdin io.Reader, stdout io.Writer) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	listener, err := net.Listen("tcp", o.listen)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	auth, err := inboundAuth(listener.Addr(), o)
+	if err != nil {
+		return err
+	}
+	rpc, err := newRPCServer(auth, o.tlsCert, o.tlsKey, o.tlsCA)
+	if err != nil {
+		return err
+	}
+	var adapter adapterServer
+	if o.live {
+		adapter, err = newLiveBackend(ctx, o, stdin)
+	} else {
+		adapter, err = loadServer(o.fixture)
+	}
+	if err != nil {
+		return err
 	}
 	meshv1.RegisterRuntimeServiceServer(rpc, adapter)
 	meshv1.RegisterProvisionerServiceServer(rpc, adapter)
-	fmt.Printf("READY %s\n", listener.Addr())
-	if err := rpc.Serve(listener); err != nil {
+	fmt.Fprintf(stdout, "READY %s\n", listener.Addr())
+	return serve(ctx, rpc, listener, drainTimeout)
+}
+
+func main() {
+	o, err := parseOptions(os.Args[1:], os.Getenv, os.Stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		os.Exit(0)
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, o, os.Stdin, os.Stdout); err != nil {
 		log.Fatal(err)
 	}
 }

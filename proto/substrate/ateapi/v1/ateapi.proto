@@ -1,0 +1,228 @@
+// Copyright 2026 The Agent Substrate Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// The part of the Agent Substrate control API that the substrate adapter calls.
+//
+// Source: github.com/kagent-dev/substrate, api/ateapi/v1/ateapi.proto. This is
+// a modified copy: it keeps the package, names and field numbers of upstream
+// v1.0.0 and v1.1.0, and omits every message and field the adapter does not
+// use. A v1.0 server refuses a request that sets a field marked "since v1.1.0".
+
+syntax = "proto3";
+
+package substrate.ateapi.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/jomcgi-org/ate-mesh/proto/substrate/ateapi/v1;ateapi";
+
+service Control {
+  rpc GetActor(GetActorRequest) returns (Actor) {}
+  rpc CreateActor(CreateActorRequest) returns (Actor) {}
+  rpc SuspendActor(SuspendActorRequest) returns (SuspendActorResponse) {}
+  rpc ResumeActor(ResumeActorRequest) returns (ResumeActorResponse) {}
+  rpc DeleteActor(DeleteActorRequest) returns (Actor) {}
+  rpc ListActors(ListActorsRequest) returns (ListActorsResponse) {}
+  rpc GetActorEgressPolicy(GetActorEgressPolicyRequest) returns (EgressPolicy) {}
+  rpc CreateActorEgressPolicy(CreateActorEgressPolicyRequest) returns (EgressPolicy) {}
+  rpc UpdateActorEgressPolicy(UpdateActorEgressPolicyRequest) returns (EgressPolicy) {}
+  rpc DeleteActorEgressPolicy(DeleteActorEgressPolicyRequest) returns (EgressPolicy) {}
+}
+
+message ResourceMetadata {
+  string atespace = 1;
+  string name = 2;
+  string uid = 3;
+  int64 version = 4;
+  google.protobuf.Timestamp create_time = 5;
+  google.protobuf.Timestamp update_time = 6;
+}
+
+message ObjectRef {
+  string atespace = 1;
+  string name = 2;
+}
+
+enum ActorState {
+  ACTOR_STATE_UNSPECIFIED = 0;
+  ACTOR_STATE_RESUMING = 1;
+  ACTOR_STATE_RUNNING = 2;
+  ACTOR_STATE_SUSPENDING = 3;
+  ACTOR_STATE_SUSPENDED = 4;
+  ACTOR_STATE_CRASHED = 5;
+  ACTOR_STATE_DELETING = 6;
+  ACTOR_STATE_REVERTING = 7;
+}
+
+message WorkerAssignment {
+  string worker_pod_uid = 4;
+  int64 worker_epoch = 8;
+  // Since v1.1.0. Empty until the actor is RUNNING.
+  string actor_activation_uid = 11;
+}
+
+message ActorStatus {
+  ActorState state = 1;
+  WorkerAssignment worker_assignment = 2;
+  int32 last_assigned_generation = 7;
+}
+
+message Actor {
+  ResourceMetadata metadata = 1;
+  ObjectRef actor_template = 2;
+  ActorStatus status = 5;
+}
+
+message GetActorRequest {
+  ObjectRef actor = 1;
+}
+
+message CreateActorRequest {
+  Actor actor = 1;
+}
+
+enum DurabilityMode {
+  DURABILITY_MODE_UNSPECIFIED = 0;
+  DURABILITY_MODE_SYNCHRONOUS = 1;
+  DURABILITY_MODE_ASYNCHRONOUS = 2;
+}
+
+message SuspendOptions {
+  DurabilityMode mode = 1;
+  // Preconditions, since v1.1.0. A mismatch fails the request with ABORTED.
+  int64 version = 2;
+  string uid = 3;
+}
+
+message SuspendActorRequest {
+  ObjectRef actor = 1;
+  SuspendOptions options = 2;
+}
+
+message SuspendActorResponse {
+  Actor actor = 1;
+}
+
+message ResumeActorRequest {
+  message Options {
+    int64 version = 1;
+    string uid = 2;
+  }
+
+  ObjectRef actor = 1;
+  // Preconditions, since v1.1.0. A mismatch fails the request with ABORTED.
+  Options options = 2;
+}
+
+message ResumeActorResponse {
+  Actor actor = 1;
+  bool resumed = 2;
+}
+
+message DeleteOptions {
+  int64 version = 1;
+  string uid = 2;
+}
+
+message DeleteActorRequest {
+  ObjectRef actor = 1;
+  DeleteOptions options = 2;
+}
+
+message ListOptions {
+  int32 page_size = 1;
+  string page_token = 2;
+}
+
+message ListActorsRequest {
+  string atespace = 1;
+  ListOptions options = 2;
+}
+
+message ListActorsResponse {
+  repeated Actor actors = 1;
+  string next_page_token = 2;
+}
+
+message EgressPolicy {
+  ResourceMetadata metadata = 1;
+  repeated EgressRule rules = 2;
+}
+
+message EgressRule {
+  HttpRule http = 1;
+  HttpsRule https = 2;
+  TlsPassthroughRule tls_passthrough = 3;
+}
+
+message HttpRule {
+  repeated string hostnames = 1;
+  Ports ports = 2;
+  HttpRuleEffects effects = 3;
+}
+
+message HttpsRule {
+  repeated string hostnames = 1;
+  Ports ports = 2;
+  HttpRuleEffects effects = 3;
+}
+
+message TlsPassthroughRule {
+  repeated string hostnames = 1;
+  Ports ports = 2;
+}
+
+message Ports {
+  AllPorts all = 1;
+  repeated int32 numbers = 2;
+}
+
+message AllPorts {}
+
+message HttpRuleEffects {
+  repeated CredentialHeader replace_headers = 1;
+}
+
+message CredentialHeader {
+  string header = 1;
+  string prefix = 2;
+  string credential_uri = 3;
+  ActorJwtSource actor_jwt = 4;
+}
+
+message ActorJwtSource {
+  repeated string audiences = 1;
+  int64 expiration_seconds = 2;
+}
+
+message GetActorEgressPolicyRequest {
+  ObjectRef actor = 1;
+  string name = 2;
+}
+
+message CreateActorEgressPolicyRequest {
+  ObjectRef actor = 1;
+  EgressPolicy egress_policy = 2;
+}
+
+message UpdateActorEgressPolicyRequest {
+  ObjectRef actor = 1;
+  EgressPolicy egress_policy = 2;
+}
+
+message DeleteActorEgressPolicyRequest {
+  ObjectRef actor = 1;
+  string name = 2;
+  DeleteOptions options = 3;
+}

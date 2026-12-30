@@ -45,10 +45,11 @@ jobs:
         run: |
           set -euo pipefail
           protoc -I proto --go_out=paths=source_relative:proto \
-            --go-grpc_out=paths=source_relative:proto proto/mesh/v1/*.proto
+            --go-grpc_out=paths=source_relative:proto \
+            proto/mesh/v1/*.proto proto/substrate/ateapi/v1/*.proto
           # Intent-to-add makes the diff show a generated file that is not committed.
-          git add --intent-to-add proto/mesh/v1/
-          git diff --exit-code proto/mesh/v1/
+          git add --intent-to-add proto/mesh/v1/ proto/substrate/ateapi/v1/
+          git diff --exit-code proto/mesh/v1/ proto/substrate/ateapi/v1/
           proto/mesh/v1/wire_test.sh
 
       - name: Check go.mod, format and vet
@@ -226,7 +227,8 @@ jobs:
         run: |
           set -euo pipefail
           protoc -I proto --go_out=paths=source_relative:proto \
-            --go-grpc_out=paths=source_relative:proto proto/mesh/v1/*.proto
+            --go-grpc_out=paths=source_relative:proto \
+            proto/mesh/v1/*.proto proto/substrate/ateapi/v1/*.proto
           for name in substrate kubernetes meter; do
             CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/adapters/${name}-adapter" "./adapters/${name}"
           done
