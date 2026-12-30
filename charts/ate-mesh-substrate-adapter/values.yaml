@@ -1,0 +1,186 @@
+# Replaces the chart name in resource names and in app.kubernetes.io/name.
+nameOverride: ""
+# Replaces <release>-<name> as the name of the adapter resources. Neither value can
+# change in a live release: a Deployment cannot change its selector.
+fullnameOverride: ""
+# The adapter and the cgroup collector run the same image.
+image:
+  repository: ghcr.io/jomcgi-org/ate-mesh-substrate-adapter
+  tag: "0.1.0"
+  # The published chart has the repository and digest of its release.
+  digest: ""
+  pullPolicy: IfNotPresent
+# The Secrets must also exist in the namespace of the cgroup collector.
+imagePullSecrets: []
+
+# All settings from here to cgroupCollector configure the adapter.
+adapter:
+  enabled: true
+# With computeIngest, keep one replica: each replica sees only a part of the samples.
+replicaCount: 1
+service:
+  # Defaults to the full name.
+  name: ""
+  port: 50051
+# Plain HTTP for /metrics and /healthz, without authentication. Permit only the
+# metrics scraper to reach it.
+metrics:
+  enabled: true
+  port: 9090
+  # Empty values keep the defaults of the adapter: mesh_substrate_wake_demand, 120s
+  # and 45s.
+  wakeDemandMetric: ""
+  wakeDemandTtl: ""
+  wakeHandoffGrace: ""
+tls:
+  # Secret with tls.crt and tls.key, and with ca.crt when clientCaEnabled is true.
+  serverSecretName: "ate-mesh-substrate-adapter-tls"
+  # Require client certificates that ca.crt signed. false needs authSecretName.
+  clientCaEnabled: true
+# Optional Secret with the bearer token of the callers.
+authSecretName: ""
+authSecretKey: "token"
+tenantId: "default"
+# Comma-separated zones that no actor or service can have.
+humanAdminZones: "human_operator"
+# Domain that completes .svc hostnames in egress policies. Empty: cluster.local.
+clusterDomain: ""
+# How long one resume waits for a free worker. Empty: 90s.
+resumeRetryTimeout: ""
+ate:
+  apiAddr: "dns:///api.ate-system.svc:443"
+  apiServerName: "api.ate-system.svc"
+  apiTokenAudience: "api.ate-system.svc"
+  apiTokenExpirationSeconds: 3600
+  # CA of the ATE API and of the key server of the actor JWTs. By default, all
+  # ClusterTrustBundles of signerName that match labelSelector ({} matches all).
+  # name selects one ClusterTrustBundle instead.
+  caTrustBundle:
+    name: ""
+    signerName: "servicedns.podcert.ate.dev/identity"
+    labelSelector:
+      matchLabels:
+        podcert.ate.dev/canarying: "live"
+  # Secret with ca.crt, for a cluster without ClusterTrustBundles.
+  caSecretName: ""
+  routerBaseUrl: "https://atenet-router.ate-system.svc:443"
+  # "header" or "path".
+  routerMode: "header"
+  # Send ate-preview-allowed: true to the ATE API.
+  previewAllowed: false
+  # Send version and UID preconditions. ATE v1.0 needs false.
+  preconditions: true
+  jwtIssuer: "https://idp.ate-system.svc"
+  jwtAudience: "session-mesh"
+  # Empty: OIDC discovery at the issuer.
+  jwtJwksUrl: ""
+  # Empty: all supported algorithms. Example: [ML-DSA-65]
+  jwtAllowedAlgs: []
+# Required. Atespace to policy zone, for example {dev: coder}. The adapter refuses
+# the actors of other atespaces.
+zoneMap: {}
+# Atespace to WorkerPool, for the wake demand gauge.
+# Example: {dev: {namespace: apps, pool: web}}
+poolMap: {}
+# Pods that are not actors. They need permission to create TokenReviews: see
+# docs/deploy.md.
+serviceCallers:
+  enabled: false
+  tokenAudience: "session-mesh-service"
+  # computeIngest also uses these two settings.
+  kubeTokenReviewUrl: "https://kubernetes.default.svc/apis/authentication.k8s.io/v1/tokenreviews"
+  kubeTokenExpirationSeconds: 3600
+  # Example: {apps/api: backend}, a namespace/serviceaccount to a zone.
+  callers: {}
+# Zone to the template of new actors.
+# Example: {coder: {atespace: dev, name: coder-base}}
+templateMap: {}
+# Zone to the ATE EgressPolicy of its template actors. {rules: []} denies all egress.
+egressPolicyMap: {}
+# TLS meter that receives the compute usage.
+meter:
+  enabled: false
+  # host:port
+  endpoint: ""
+  tokenAudience: "session-mesh-meter"
+  tokenExpirationSeconds: 3600
+  # CA file of the meter. The default is ca.crt of tls.serverSecretName, and empty
+  # selects the system roots.
+  caPath: "/etc/substrate-adapter/tls/ca.crt"
+  # A ClusterTrustBundle or a Secret with ca.crt replaces caPath.
+  caTrustBundleName: ""
+  caSecretName: ""
+# HTTPS listener for the samples of the cgroup collectors, with the certificate of
+# tls.serverSecretName. It needs the meter.
+computeIngest:
+  enabled: false
+  port: 8443
+  tokenAudience: "session-mesh-compute-ingest"
+  # ServiceAccounts of the collectors, as namespace/serviceaccount.
+  callers: []
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile: { type: RuntimeDefault }
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: { drop: ["ALL"] }
+resources:
+  requests:
+    cpu: 25m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}
+
+# DaemonSet that reads the cgroup counters of the sandboxes of each node and sends
+# them to computeIngest. It calls no Kubernetes API.
+cgroupCollector:
+  enabled: false
+  # Defaults to <fullname>-cgroup-collector. It is also the only selector label, so it
+  # cannot change in a live release.
+  name: ""
+  # Defaults to the release namespace.
+  namespace: ""
+  serviceAccountAnnotations: {}
+  daemonSetAnnotations: {}
+  # Mount path of hostCgroupPath in the container.
+  cgroupRoot: "/host/cgroup"
+  hostCgroupPath: "/sys/fs/cgroup"
+  # Keep it below 60s.
+  collectInterval: "15s"
+  # Defaults to computeIngest of this release. Required without it.
+  ingestUrl: ""
+  # Must equal computeIngest.tokenAudience of the adapter.
+  ingestTokenAudience: "session-mesh-compute-ingest"
+  ingestTokenExpirationSeconds: 3600
+  # CA of the ingest: a ClusterTrustBundle, or a Secret with ca.crt in the namespace of
+  # the collector. Without one, the collector uses the system roots.
+  ingestTrustBundleName: ""
+  ingestCaSecretName: ""
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    seccompProfile: { type: RuntimeDefault }
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities: { drop: ["ALL"] }
+  resources:
+    requests:
+      cpu: 10m
+      memory: 24Mi
+    limits:
+      cpu: 200m
+      memory: 96Mi
+  nodeSelector: {}
+  tolerations: []
+  podAnnotations: {}

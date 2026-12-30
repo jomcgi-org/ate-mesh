@@ -75,11 +75,22 @@ jobs:
 
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
 
-      - name: Lint chart
-        run: helm lint charts/ate-mesh
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Lint charts
+        run: helm lint charts/ate-mesh charts/ate-mesh-substrate-adapter
 
       - name: Check renders
         run: YQ_BIN="$(command -v yq)" charts/ate-mesh/chart_test.sh
+
+      - name: Check renders of the substrate adapter chart against the adapter
+        run: |
+          set -euo pipefail
+          go build -o "${RUNNER_TEMP}/substrate-adapter" ./adapters/substrate
+          YQ_BIN="$(command -v yq)" ADAPTER_BIN="${RUNNER_TEMP}/substrate-adapter" \
+            charts/ate-mesh-substrate-adapter/chart_test.sh
 
       - name: Check the digest stamping of the release workflow
         run: |
@@ -89,6 +100,10 @@ jobs:
             ghcr.io/example/ate-mesh "sha256:$(printf '%064d' 1)" \
             ghcr.io/example/ate-mesh-envoy "sha256:$(printf '%064d' 2)"
           helm package "${RUNNER_TEMP}/chart" --version 0.0.0-ci -d "${RUNNER_TEMP}"
+          cp -r charts/ate-mesh-substrate-adapter "${RUNNER_TEMP}/substrate-chart"
+          scripts/stamp-substrate-chart.sh "${RUNNER_TEMP}/substrate-chart" \
+            ghcr.io/example/ate-mesh-substrate-adapter "sha256:$(printf '%064d' 3)"
+          helm package "${RUNNER_TEMP}/substrate-chart" --version 0.0.0-ci -d "${RUNNER_TEMP}"
 
   observability:
     name: Alerts, dashboard & benchmark recorder

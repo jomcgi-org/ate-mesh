@@ -154,7 +154,7 @@ jobs:
           retention-days: 7
 
   chart:
-    name: Package, sign, attest & verify Helm chart
+    name: Package, sign, attest & verify chart ${{ matrix.name }}
     needs: [meta, images]
     runs-on: ubuntu-24.04
     permissions:
@@ -162,12 +162,21 @@ jobs:
       packages: write
       id-token: write
       attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The stamp script takes each image with its digest, in this order.
+          - name: ate-mesh
+            stamp: scripts/stamp-chart.sh
+            images: ate-mesh ate-mesh-envoy
+          - name: ate-mesh-substrate-adapter
+            stamp: scripts/stamp-substrate-chart.sh
+            images: ate-mesh-substrate-adapter
     env:
       ORG: ${{ needs.meta.outputs.org }}
       VERSION: ${{ needs.meta.outputs.version }}
-    outputs:
-      name: ${{ steps.helm.outputs.name }}
-      digest: ${{ steps.helm.outputs.digest }}
+      NAME: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -194,18 +203,23 @@ jobs:
         id: helm
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STAMP: ${{ matrix.stamp }}
+          IMAGES: ${{ matrix.images }}
         run: |
           set -euo pipefail
-          chart="${RUNNER_TEMP}/chart/ate-mesh"
+          chart="${RUNNER_TEMP}/chart/${NAME}"
           mkdir -p "${RUNNER_TEMP}/chart"
-          cp -r charts/ate-mesh "${chart}"
-          scripts/stamp-chart.sh "${chart}" \
-            "${ORG}/ate-mesh" "$(cat "${RUNNER_TEMP}/digests/ate-mesh")" \
-            "${ORG}/ate-mesh-envoy" "$(cat "${RUNNER_TEMP}/digests/ate-mesh-envoy")"
+          cp -r "charts/${NAME}" "${chart}"
+          pins=()
+          for image in ${IMAGES}; do
+            digest="$(cat "${RUNNER_TEMP}/digests/${image}")"
+            pins+=("${ORG}/${image}" "${digest}")
+          done
+          "${STAMP}" "${chart}" "${pins[@]}"
           helm package "${chart}" --version "${VERSION}" --app-version "${VERSION}" -d "${RUNNER_TEMP}/pkg"
           echo "${GITHUB_TOKEN}" | helm registry login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
           for attempt in 1 2 3; do
-            if helm push "${RUNNER_TEMP}/pkg/ate-mesh-${VERSION}.tgz" "oci://${ORG}/charts" 2>&1 | tee "${RUNNER_TEMP}/push.log"; then
+            if helm push "${RUNNER_TEMP}/pkg/${NAME}-${VERSION}.tgz" "oci://${ORG}/charts" 2>&1 | tee "${RUNNER_TEMP}/push.log"; then
               break
             fi
             if [[ "${attempt}" -eq 3 ]]; then
@@ -216,7 +230,7 @@ jobs:
           digest="$(awk '/Digest:/ {print $2}' "${RUNNER_TEMP}/push.log")"
           [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]
           {
-            echo "name=${ORG}/charts/ate-mesh"
+            echo "name=${ORG}/charts/${NAME}"
             echo "digest=${digest}"
           } >> "${GITHUB_OUTPUT}"
 
@@ -243,6 +257,22 @@ jobs:
             --certificate-identity-regexp "^https://github\.com/${GITHUB_REPOSITORY}/\.github/workflows/release\.yml@refs/tags/" \
             --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
 
+      # The outputs of a matrix job would keep the digest of one chart only.
+      - name: Save the digest for the release notes
+        env:
+          DIGEST: ${{ steps.helm.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/chart-digests"
+          echo "${DIGEST}" > "${RUNNER_TEMP}/chart-digests/${NAME}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chart-digest-${{ matrix.name }}
+          path: ${{ runner.temp }}/chart-digests/${{ matrix.name }}
+          if-no-files-found: error
+          retention-days: 7
+
   github-release:
     name: Publish GitHub Release
     needs: [meta, images, chart]
@@ -256,6 +286,12 @@ jobs:
           merge-multiple: true
           path: ${{ runner.temp }}/digests
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: chart-digest-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/chart-digests
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -263,10 +299,10 @@ jobs:
           ORG: ${{ needs.meta.outputs.org }}
           TAG: ${{ needs.meta.outputs.tag }}
           VERSION: ${{ needs.meta.outputs.version }}
-          CHART_NAME: ${{ needs.chart.outputs.name }}
-          CHART_DIGEST: ${{ needs.chart.outputs.digest }}
         run: |
           set -euo pipefail
+          chart_digest="$(cat "${RUNNER_TEMP}/chart-digests/ate-mesh")"
+          adapter_chart_digest="$(cat "${RUNNER_TEMP}/chart-digests/ate-mesh-substrate-adapter")"
           if gh release view "${TAG}" >/dev/null 2>&1; then
             echo "GitHub Release ${TAG} already exists; skipping creation."
             exit 0
@@ -283,7 +319,8 @@ jobs:
           {
             echo '### Published OCI artifacts (signed and attested)'
             echo
-            echo "- **Helm chart, with both images pinned by digest:** \`oci://${CHART_NAME}:${VERSION}\` (\`${CHART_DIGEST}\`)"
+            echo "- **Helm chart, with both images pinned by digest:** \`oci://${ORG}/charts/ate-mesh:${VERSION}\` (\`${chart_digest}\`)"
+            echo "- **Helm chart of the substrate adapter, with its image pinned by digest:** \`oci://${ORG}/charts/ate-mesh-substrate-adapter:${VERSION}\` (\`${adapter_chart_digest}\`)"
             for name in ate-mesh ate-mesh-envoy ate-mesh-kubernetes-adapter ate-mesh-substrate-adapter ate-mesh-meter-adapter; do
               echo "- \`${ORG}/${name}:${TAG}@$(cat "${RUNNER_TEMP}/digests/${name}")\`"
             done
@@ -291,13 +328,14 @@ jobs:
             echo '### Install'
             echo
             echo '```bash'
-            echo "helm upgrade --install mesh oci://${CHART_NAME} --version ${VERSION} --set replicaCount=1"
+            echo "helm upgrade --install mesh oci://${ORG}/charts/ate-mesh --version ${VERSION} --set replicaCount=1"
             echo '```'
             echo
             echo '### Verify SLSA provenance'
             echo
             echo '```bash'
-            echo "gh attestation verify oci://${CHART_NAME}@${CHART_DIGEST} --repo ${GH_REPO}"
+            echo "gh attestation verify oci://${ORG}/charts/ate-mesh@${chart_digest} --repo ${GH_REPO}"
+            echo "gh attestation verify oci://${ORG}/charts/ate-mesh-substrate-adapter@${adapter_chart_digest} --repo ${GH_REPO}"
             for name in ate-mesh ate-mesh-envoy ate-mesh-kubernetes-adapter ate-mesh-substrate-adapter ate-mesh-meter-adapter; do
               echo "gh attestation verify oci://${ORG}/${name}@$(cat "${RUNNER_TEMP}/digests/${name}") --repo ${GH_REPO}"
             done
