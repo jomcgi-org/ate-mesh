@@ -50,10 +50,21 @@ type ateConfig struct {
 	// OmitPreconditions leaves the version and UID out of resume and suspend
 	// requests. ATE v1.0 refuses a request that has them.
 	OmitPreconditions bool
+	// PoolMap names the WorkerPool of each atespace whose wakes raise demand.
+	PoolMap map[string]poolRef
+	// WakeDemandTTL keeps the demand of a wake that waits for a worker.
+	WakeDemandTTL time.Duration
+	// WakeHandoffGrace keeps the demand after a resume, until the autoscaler
+	// counts the actor as a user of its worker.
+	WakeHandoffGrace time.Duration
+	// WakeDemandMetric is the name of the exported gauge.
+	WakeDemandMetric string
 }
 
 const (
 	defaultResumeRetryTimeout = 90 * time.Second
+	defaultWakeDemandTTL      = 120 * time.Second
+	defaultWakeHandoffGrace   = 45 * time.Second
 	defaultClusterDomain      = "cluster.local"
 
 	// humanZone never belongs to an actor or service, whatever the configuration.
@@ -72,6 +83,7 @@ type ateBackend struct {
 	control         ateapi.ControlClient
 	verifier        tokenVerifier
 	serviceVerifier serviceCallerVerifier // nil without service callers
+	demand          *wakeDemand
 	flights         singleflight.Group
 	now             func() time.Time
 
@@ -94,6 +106,7 @@ type activeWake struct {
 	done              chan struct{}
 	sourceActivation  string
 	resumedActivation string
+	demandRev         uint64
 }
 
 // Index entries are snapshots. Only the name and atespace are lookup hints.
@@ -232,11 +245,30 @@ func newATEBackend(cfg ateConfig, control ateapi.ControlClient, verifier tokenVe
 			return nil, fmt.Errorf("the template of zone %q needs a name and an atespace that maps to the zone", zone)
 		}
 	}
-	if cfg.ResumeRetryTimeout < 0 {
-		return nil, fmt.Errorf("the resume retry timeout must not be negative")
+	if err := validatePoolMap(cfg.PoolMap, cfg.ZoneMap); err != nil {
+		return nil, err
 	}
-	if cfg.ResumeRetryTimeout == 0 {
-		cfg.ResumeRetryTimeout = defaultResumeRetryTimeout
+	if cfg.WakeDemandMetric == "" {
+		cfg.WakeDemandMetric = defaultWakeDemandMetric
+	}
+	if !metricName.MatchString(cfg.WakeDemandMetric) {
+		return nil, fmt.Errorf("invalid wake demand metric name %q", cfg.WakeDemandMetric)
+	}
+	for _, d := range []struct {
+		name     string
+		value    *time.Duration
+		fallback time.Duration
+	}{
+		{"resume retry timeout", &cfg.ResumeRetryTimeout, defaultResumeRetryTimeout},
+		{"wake demand TTL", &cfg.WakeDemandTTL, defaultWakeDemandTTL},
+		{"wake handoff grace", &cfg.WakeHandoffGrace, defaultWakeHandoffGrace},
+	} {
+		if *d.value < 0 {
+			return nil, fmt.Errorf("the %s must not be negative", d.name)
+		}
+		if *d.value == 0 {
+			*d.value = d.fallback
+		}
 	}
 	expandedPolicies := make(map[string]*ateapi.EgressPolicy, len(cfg.EgressPolicyMap))
 	for zone, policy := range cfg.EgressPolicyMap {
@@ -253,12 +285,14 @@ func newATEBackend(cfg ateConfig, control ateapi.ControlClient, verifier tokenVe
 		expandedPolicies[zone] = expandClusterHostnames(policy, cfg.ClusterDomain)
 	}
 	cfg.EgressPolicyMap = expandedPolicies
-	return &ateBackend{
+	b := &ateBackend{
 		now: time.Now, cfg: cfg, control: control, verifier: verifier, byUID: make(map[string]ateActor),
 		suspendGen: make(map[string]uint64), activeWakes: make(map[string]map[*activeWake]struct{}),
 		flightTimeout: max(cfg.ResumeRetryTimeout+10*time.Second, 30*time.Second),
 		resumeBackoff: 500 * time.Millisecond, resumeBackoffLimit: 5 * time.Second,
-	}, nil
+	}
+	b.demand = newWakeDemand(cfg.WakeDemandMetric, cfg.PoolMap, func() time.Time { return b.now() })
+	return b, nil
 }
 
 func (a ateActor) ref() *ateapi.ObjectRef {
@@ -633,10 +667,66 @@ func (b *ateBackend) beginWake(ctx context.Context, uid, sourceActivation string
 	}, nil
 }
 
+// holdDemand holds mu, so a stale wake cannot restore demand that a Suspend
+// removed.
+func (b *ateBackend) holdDemand(a ateActor, w *activeWake, gen uint64, ttl time.Duration) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.suspendGen[a.uid] > gen {
+		return errSuspended
+	}
+	if rev := b.demand.hold(a, ttl); rev > 0 {
+		w.demandRev = rev
+	}
+	return nil
+}
+
+// settleDemand applies the result of a wake to its demand. After a Suspend, the
+// demand can belong to a later wake, so a stale wake changes nothing.
+func (b *ateBackend) settleDemand(a, current ateActor, w *activeWake, gen uint64, err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.suspendGen[a.uid] > gen {
+		return
+	}
+	switch status.Code(err) {
+	case codes.OK:
+		if current.uid == a.uid {
+			b.demand.hold(current, b.cfg.WakeHandoffGrace)
+		} else {
+			b.demand.hold(a, b.cfg.WakeHandoffGrace)
+		}
+	case codes.ResourceExhausted, codes.Unavailable, codes.DeadlineExceeded, codes.Canceled:
+		// The caller tries again. The demand stays, so the pool can get its
+		// first worker between the tries.
+	default:
+		// Another wake can still wait for a worker, or a concurrent EnsureActor
+		// may have already succeeded and advanced the demand revision for grace.
+		// Only clear if no other wake is active and no newer hold superseded w.
+		delete(b.activeWakes[a.uid], w)
+		if len(b.activeWakes[a.uid]) == 0 && w.demandRev > 0 {
+			b.demand.clearIfAtMost(a, w.demandRev)
+		}
+	}
+}
+
+// clearIdleDemand removes demand only if no active wake exists and the stored
+// demand either predates stopWakes (rev <= maxRev) or came from an actor
+// version strictly older than suspendedVersion.
+func (b *ateBackend) clearIdleDemand(a ateActor, suspendedVersion int64, maxRev uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.activeWakes[a.uid]) != 0 {
+		return
+	}
+	b.demand.clearBeforeSuspend(a, suspendedVersion, maxRev)
+}
+
 // stopWakes makes each earlier wake of the actor stale, cancels those in
-// progress and waits for their end. It returns any replacement activation IDs
-// produced by stopped wakes that started from reqActivation.
-func (b *ateBackend) stopWakes(ctx context.Context, a ateActor, reqActivation string) ([]string, error) {
+// progress, removes their demand and waits for their end. It returns any
+// replacement activation IDs produced by stopped wakes that started from
+// reqActivation, plus the demand revision immediately after clearing.
+func (b *ateBackend) stopWakes(ctx context.Context, a ateActor, reqActivation string) ([]string, uint64, error) {
 	b.mu.Lock()
 	b.suspends++
 	b.suspendGen[a.uid] = b.suspends
@@ -644,6 +734,8 @@ func (b *ateBackend) stopWakes(ctx context.Context, a ateActor, reqActivation st
 	for _, w := range stopped {
 		w.cancel()
 	}
+	b.demand.clear(a)
+	demandRev := b.demand.currentRev()
 	b.mu.Unlock()
 	var replaced []string
 	for _, w := range stopped {
@@ -653,10 +745,10 @@ func (b *ateBackend) stopWakes(ctx context.Context, a ateActor, reqActivation st
 				replaced = append(replaced, w.resumedActivation)
 			}
 		case <-ctx.Done():
-			return nil, status.FromContextError(ctx.Err()).Err()
+			return nil, 0, status.FromContextError(ctx.Err()).Err()
 		}
 	}
-	return replaced, nil
+	return replaced, demandRev, nil
 }
 
 // checkGuards refuses to change an actor without the values that fence it.
@@ -693,6 +785,7 @@ func (b *ateBackend) resume(ctx context.Context, a ateActor, gen uint64) (ateAct
 		return ateActor{}, err
 	}
 	if a.running() {
+		// The actor already has a worker, so it raises no demand.
 		if b.stale(a.uid, gen) {
 			return ateActor{}, errSuspended
 		}
@@ -703,10 +796,11 @@ func (b *ateBackend) resume(ctx context.Context, a ateActor, gen uint64) (ateAct
 		return ateActor{}, err
 	}
 	defer end()
-	current, resumed, err := b.resumeWithRetry(ctx, a, gen)
+	current, resumed, err := b.resumeWithRetry(ctx, a, w, gen)
 	if err == nil && resumed {
 		w.resumedActivation = current.activation()
 	}
+	b.settleDemand(a, current, w, gen, err)
 	if b.stale(a.uid, gen) {
 		return ateActor{}, errSuspended
 	}
@@ -714,9 +808,10 @@ func (b *ateBackend) resume(ctx context.Context, a ateActor, gen uint64) (ateAct
 }
 
 // resumeWithRetry waits for a worker and for restore completion. A pool that
-// scales up can have no free worker when the wake arrives, and upstream ATE
+// scales up can have no free worker when the wake arrives, and the demand of
+// this actor is what starts one in a pool that scaled to zero. Upstream ATE
 // only finalizes the worker assignment when state reaches RUNNING.
-func (b *ateBackend) resumeWithRetry(ctx context.Context, a ateActor, gen uint64) (ateActor, bool, error) {
+func (b *ateBackend) resumeWithRetry(ctx context.Context, a ateActor, w *activeWake, gen uint64) (ateActor, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, b.cfg.ResumeRetryTimeout)
 	defer cancel()
 	backoff := b.resumeBackoff
@@ -772,8 +867,9 @@ func (b *ateBackend) resumeWithRetry(ctx context.Context, a ateActor, gen uint64
 			}
 			a = fresh
 		}
-		if b.stale(a.uid, gen) {
-			return ateActor{}, false, errSuspended
+		// Each attempt renews the demand before ATE looks for a worker.
+		if err := b.holdDemand(a, w, gen, b.cfg.WakeDemandTTL); err != nil {
+			return ateActor{}, false, err
 		}
 		req := &ateapi.ResumeActorRequest{Actor: a.ref()}
 		if !b.cfg.OmitPreconditions {
@@ -968,7 +1064,7 @@ func (b *ateBackend) Suspend(ctx context.Context, req *meshv1.SuspendRequest) (*
 	if a.activation() != req.ActivationId {
 		return nil, notFound
 	}
-	replaced, err := b.stopWakes(ctx, a, req.ActivationId)
+	replaced, demandRev, err := b.stopWakes(ctx, a, req.ActivationId)
 	if err != nil {
 		return nil, err
 	}
@@ -993,10 +1089,16 @@ func (b *ateBackend) Suspend(ctx context.Context, req *meshv1.SuspendRequest) (*
 	}
 	resp, err := b.control.SuspendActor(ctx, &ateapi.SuspendActorRequest{Actor: a.ref(), Options: options})
 	if err != nil {
+		b.clearIdleDemand(a, 0, demandRev)
 		return nil, b.explainGuards(err)
 	}
+	// Use the version from SuspendActor's own response rather than observe(),
+	// which re-reads the live actor when a subsequent wake already advanced it.
+	suspendedVer := resp.GetActor().GetMetadata().GetVersion()
 	if _, err := b.observe(ctx, resp.GetActor(), a.ref(), a.uid); err != nil {
+		b.clearIdleDemand(a, suspendedVer, demandRev)
 		return nil, err
 	}
+	b.clearIdleDemand(a, suspendedVer, demandRev)
 	return &meshv1.SuspendResponse{}, nil
 }

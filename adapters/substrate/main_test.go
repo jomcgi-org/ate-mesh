@@ -14,6 +14,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -303,6 +304,9 @@ func TestParseOptionsSelectsTheBackend(t *testing.T) {
 		"one flag":          {nil, []string{"--tenant-id=team"}},
 		"one variable":      {map[string]string{"ATE_API_ADDR": "api:443"}, nil},
 		"live with fixture": {nil, append(slices.Clone(liveArgs), "-fixture", "f.json")},
+		"pool map alone":    {nil, []string{`--pool-map={"dev":{"namespace":"apps","pool":"web"}}`}},
+		"pool map, fixture": {nil, []string{"-fixture", "f.json", "--pool-map={}"}},
+		"metrics alone":     {nil, []string{"--metrics-listen=127.0.0.1:0"}},
 		"removed flag":      {nil, []string{"--ate-api", "https://api.example"}},
 	} {
 		if _, err := parse(tc.env, tc.args...); err == nil {
@@ -335,6 +339,19 @@ func TestParseLiveOptions(t *testing.T) {
 		b.ClusterDomain != "cluster.local" || b.ResumeRetryTimeout != 90*time.Second {
 		t.Errorf("backend options %+v", b)
 	}
+	if len(b.PoolMap) != 0 || o.metricsListen != "" || b.WakeDemandTTL != 120*time.Second || b.WakeHandoffGrace != 45*time.Second ||
+		b.WakeDemandMetric != "mesh_substrate_wake_demand" {
+		t.Errorf("wake demand defaults %+v", b)
+	}
+	o, err = parse(nil, append(slices.Clone(liveArgs), `--zone-map={"dev":"coder"}`, `--pool-map={"dev":{"namespace":"apps","pool":"web"}}`,
+		"--metrics-listen=127.0.0.1:9090", "--wake-demand-ttl=3m", "--wake-handoff-grace=10s", "--wake-demand-metric=factory_worker_pool_demand")...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := o.backend; b.PoolMap["dev"] != webPool || o.metricsListen != "127.0.0.1:9090" || b.WakeDemandTTL != 3*time.Minute ||
+		b.WakeHandoffGrace != 10*time.Second || b.WakeDemandMetric != "factory_worker_pool_demand" {
+		t.Errorf("wake demand options %+v", b)
+	}
 	if o, err = parse(nil, liveArgs...); err != nil || o.backend.OmitPreconditions || o.jwt.AllowedAlgs != nil {
 		t.Errorf("defaults: %+v, %v", o, err)
 	}
@@ -346,6 +363,9 @@ func TestParseLiveOptions(t *testing.T) {
 	for _, arg := range []string{
 		"--zone-map=[]", `--zone-map={"dev":"coder"} {}`, `--template-map={"coder":{"namespace":"dev"}}`, `--egress-policy-map={"coder":{}}`,
 		"--service-callers=", "--jwt-allowed-algs=,", "--ate-api-token-env=UNSET", "--meter-endpoint=meter:443", "--resume-retry-timeout=1",
+		"--pool-map=", `--pool-map={} {}`, `--pool-map={"dev":{"namespace":"apps","pool":"web","spare":1}}`,
+		"--wake-demand-metric=", "--wake-demand-metric=wake-demand", "--wake-demand-ttl=5", "--wake-demand-ttl=0s", "--wake-demand-ttl=-1s",
+		"--wake-handoff-grace=0s", "--wake-handoff-grace=-1s",
 	} {
 		if _, err := parse(nil, append(slices.Clone(liveArgs), arg)...); err == nil {
 			t.Errorf("accepted %s", arg)
@@ -551,5 +571,99 @@ func TestRunLive(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("no compute sample reached the meter")
+	}
+}
+
+// metricsOptions is a live adapter whose ATE is never called.
+func metricsOptions(t *testing.T, metricsListen string) *options {
+	t.Helper()
+	idp := newTestIssuer(t, httptest.NewTLSServer, newTestSigner(t, "ES256", "k"))
+	ca := filepath.Join(t.TempDir(), "ca")
+	writeFiles(t, map[string][]byte{ca: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: idp.Certificate().Raw})})
+	o, err := parse(map[string]string{"MESH_ADAPTER_AUTH_TOKEN": "secret"},
+		"--ate-api-addr=127.0.0.1:1", "--ate-api-ca-file="+ca, "--ate-preview-allowed", "--ate-api-token-file="+ca,
+		"--tenant-id=team", `--zone-map={"dev":"coder"}`, "--router-base-url=https://router.example",
+		"--jwt-issuer="+idp.URL, "--jwt-audience="+testAudience, "--jwt-ca-file="+ca,
+		`--pool-map={"dev":{"namespace":"apps","pool":"web"}}`, "--wake-demand-metric=custom_demand", "--metrics-listen="+metricsListen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return o
+}
+
+func TestRunServesMetrics(t *testing.T) {
+	free := listenOn(t, "127.0.0.1:0")
+	addr := free.Addr().String()
+	free.Close()
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 10 * time.Second}
+	t.Run("running", func(t *testing.T) {
+		// The listener is open before the READY line.
+		startAdapter(t, metricsOptions(t, addr), nil)
+		for path, want := range map[string]string{
+			"/healthz": "ok\n", "/metrics": `custom_demand{pool_namespace="apps",pool="web",source="pending"} 0`,
+		} {
+			res, err := client.Get("http://" + addr + path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := io.ReadAll(res.Body)
+			res.Body.Close()
+			if err != nil || res.StatusCode != http.StatusOK || !strings.Contains(string(body), want) {
+				t.Errorf("%s: %s %q, %v", path, res.Status, body, err)
+			}
+		}
+	})
+	// The subtest cleanup stopped the adapter without an error.
+	if _, err := net.Dial("tcp", addr); err == nil {
+		t.Fatal("the metrics listener outlived the adapter")
+	}
+}
+
+func TestRunReportsAMetricsListenError(t *testing.T) {
+	taken := listenOn(t, "127.0.0.1:0")
+	defer taken.Close()
+	err := run(t.Context(), metricsOptions(t, taken.Addr().String()), nil, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "--metrics-listen") {
+		t.Fatalf("a metrics address in use: %v", err)
+	}
+}
+
+func TestServeHTTP(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	handler := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		close(entered)
+		<-release
+	})
+	lis := listenOn(t, "127.0.0.1:0")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	served, called := make(chan error, 1), make(chan error, 1)
+	go func() { served <- serveHTTP(ctx, lis, handler) }()
+	go func() {
+		res, err := http.Get("http://" + lis.Addr().String())
+		if err == nil {
+			res.Body.Close()
+		}
+		called <- err
+	}()
+	<-entered
+	cancel()
+	select {
+	case err := <-served:
+		t.Fatalf("stopped with a request in progress: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	if err := <-called; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+	// A listener that fails ends the server with its error.
+	closed := listenOn(t, "127.0.0.1:0")
+	closed.Close()
+	if err := serveHTTP(t.Context(), closed, handler); err == nil {
+		t.Fatal("ignored a failed listener")
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"slices"
@@ -238,6 +239,8 @@ type options struct {
 	jwt      actorJWTOptions
 	services kubeServiceVerifierConfig
 
+	metricsListen string
+
 	meterEndpoint, meterCA, meterServerName, meterToken string
 }
 
@@ -282,6 +285,12 @@ func parseOptions(args []string, getenv func(string) string, stderr io.Writer) (
 	egress := fs.String("egress-policy-map", "{}", "JSON object mapping zones to the protojson ATE EgressPolicy of their template actors")
 	fs.StringVar(&o.backend.ClusterDomain, "cluster-domain", defaultClusterDomain, "Kubernetes DNS domain appended to .svc hostnames in egress policies")
 	fs.DurationVar(&o.backend.ResumeRetryTimeout, "resume-retry-timeout", defaultResumeRetryTimeout, "how long one resume waits for a worker")
+
+	fs.StringVar(&o.metricsListen, "metrics-listen", "", "TCP address of the plaintext HTTP server for /metrics and /healthz; empty disables it")
+	pools := fs.String("pool-map", "{}", `JSON object mapping atespaces to the {"namespace":"...","pool":"..."} of their WorkerPool`)
+	fs.DurationVar(&o.backend.WakeDemandTTL, "wake-demand-ttl", defaultWakeDemandTTL, "how long a wake without a worker keeps the demand of its pool")
+	fs.DurationVar(&o.backend.WakeHandoffGrace, "wake-handoff-grace", defaultWakeHandoffGrace, "how long a resumed actor keeps the demand of its pool")
+	fs.StringVar(&o.backend.WakeDemandMetric, "wake-demand-metric", defaultWakeDemandMetric, "name of the wake demand gauge")
 
 	env(&o.jwt.Issuer, "jwt-issuer", "ACTOR_JWT_ISSUER", "actor JWT issuer")
 	env(&o.jwt.Audience, "jwt-audience", "ACTOR_JWT_AUDIENCE", "actor JWT audience")
@@ -342,6 +351,16 @@ func parseOptions(args []string, getenv func(string) string, stderr io.Writer) (
 		return nil, fmt.Errorf("invalid --egress-policy-map: %w", err)
 	}
 	o.backend.EgressPolicyMap = policies
+	if o.backend.PoolMap, err = parsePoolMap(*pools); err != nil {
+		return nil, fmt.Errorf("invalid --pool-map: %w", err)
+	}
+	if !metricName.MatchString(o.backend.WakeDemandMetric) {
+		return nil, fmt.Errorf("invalid --wake-demand-metric %q", o.backend.WakeDemandMetric)
+	}
+	// The backend reads zero as its default, which a flag must not hide.
+	if o.backend.WakeDemandTTL <= 0 || o.backend.WakeHandoffGrace <= 0 {
+		return nil, errors.New("--wake-demand-ttl and --wake-handoff-grace must be positive")
+	}
 	o.services.allowed = o.backend.ServiceCallers
 	if *tokenEnv != "" {
 		if o.ate.token = strings.TrimSpace(getenv(*tokenEnv)); o.ate.token == "" || strings.ContainsAny(o.ate.token, " \t\r\n") {
@@ -434,6 +453,33 @@ func serve(ctx context.Context, rpc *grpc.Server, listener net.Listener, drain t
 	}
 }
 
+// metricsDrainTimeout follows drainTimeout, and both fit in the 30 s of the pod.
+const metricsDrainTimeout = 5 * time.Second
+
+// serveHTTP runs the metrics server until ctx ends, and then drains it.
+func serveHTTP(ctx context.Context, listener net.Listener, handler http.Handler) error {
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(listener) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		drain, cancel := context.WithTimeout(context.Background(), metricsDrainTimeout)
+		defer cancel()
+		if srv.Shutdown(drain) != nil {
+			srv.Close()
+		}
+		return nil
+	}
+}
+
 func run(ctx context.Context, o *options, stdin io.Reader, stdout io.Writer) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -451,18 +497,40 @@ func run(ctx context.Context, o *options, stdin io.Reader, stdout io.Writer) err
 		return err
 	}
 	var adapter adapterServer
+	stopMetrics := func() error { return nil }
 	if o.live {
-		adapter, err = newLiveBackend(ctx, o, stdin)
-	} else {
-		adapter, err = loadServer(o.fixture)
-	}
-	if err != nil {
+		b, err := newLiveBackend(ctx, o, stdin)
+		if err != nil {
+			return err
+		}
+		adapter = b
+		if o.metricsListen != "" {
+			web, err := net.Listen("tcp", o.metricsListen)
+			if err != nil {
+				return fmt.Errorf("listen on --metrics-listen: %w", err)
+			}
+			// The metrics stay available while the gRPC server drains. Their
+			// failure stops the adapter.
+			webCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
+			defer stop()
+			done := make(chan error, 1)
+			go func() {
+				done <- serveHTTP(webCtx, web, b.demand.handler())
+				cancel()
+			}()
+			stopMetrics = func() error {
+				stop()
+				return <-done
+			}
+		}
+	} else if adapter, err = loadServer(o.fixture); err != nil {
 		return err
 	}
 	meshv1.RegisterRuntimeServiceServer(rpc, adapter)
 	meshv1.RegisterProvisionerServiceServer(rpc, adapter)
 	fmt.Fprintf(stdout, "READY %s\n", listener.Addr())
-	return serve(ctx, rpc, listener, drainTimeout)
+	err = serve(ctx, rpc, listener, drainTimeout)
+	return errors.Join(err, stopMetrics())
 }
 
 func main() {

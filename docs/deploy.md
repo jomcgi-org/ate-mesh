@@ -170,6 +170,11 @@ Without a live setting, the adapter serves the example fixture. One live flag or
 | `--egress-policy-map` | JSON object of zone to Substrate `EgressPolicy`. The adapter applies it before each resume of an actor in the atespace of the template. `"rules": []` denies all egress. |
 | `--cluster-domain` | Domain that the adapter appends to `.svc` hostnames in egress policies. The default is `cluster.local`. |
 | `--resume-retry-timeout` | How long one resume waits for a free worker. The default is `90s`. |
+| `--metrics-listen` | Address of an HTTP server for `/metrics` and `/healthz`, for example `0.0.0.0:9090`. The default is empty, which disables it. |
+| `--pool-map` | JSON object of atespace to WorkerPool, for example `{"dev":{"namespace":"apps","pool":"web"}}`. Each atespace must be in `--zone-map`. |
+| `--wake-demand-ttl` | How long a wake without a worker keeps the demand of its pool. The default is `120s`. Keep it above `--resume-retry-timeout`. |
+| `--wake-handoff-grace` | How long a resumed actor keeps the demand of its pool. The default is `45s`. |
+| `--wake-demand-metric` | Name of the demand gauge. The default is `mesh_substrate_wake_demand`. |
 
 The adapter reads its server certificate, client CAs and control API certificates again for each new connection, so their rotation needs no restart.
 
@@ -190,6 +195,14 @@ wedges:
 Add the SPIFFE ID of the mesh ServiceAccount, `spiffe://<trust-domain>/ns/<namespace>/sa/<name>`, to `atenetRouter.ingressAllowedSPIFFEIDs` in the Substrate chart. An empty list denies all ingress. `--router-mode=path` instead returns `<router-base-url>/actors/<actor-uid>` for a router that reads the path.
 
 **Service callers.** `--service-callers` maps `<namespace>/<serviceaccount>` to a zone for pods that are not actors. It needs `--service-token-audience`, `--kube-tokenreview-url`, `--kube-ca` and `--kube-bearer-file`, and that Kubernetes identity needs `create` on `tokenreviews`.
+
+**Wake demand.** A suspended actor uses no worker, so a pool that scaled to zero needs a signal to start one. With `--metrics-listen` and `--pool-map`, the adapter exports a gauge of the actors in each pool that wait for a worker or got one a moment ago:
+
+```text
+mesh_substrate_wake_demand{pool_namespace="apps",pool="web",source="pending"} 1
+```
+
+Idle pools report `0`, so an autoscaler always finds the series. The labels never name an actor. Each adapter replica reports only its own wakes, so summing across replicas is an approximation that can double-count an actor if retries land on multiple replicas during the demand TTL or handoff grace window. The listener has no TLS or authentication: permit only the metrics scraper and the kubelet to reach it.
 
 **Compute samples.** `--meter-endpoint` sends the JSON samples on stdin to a TLS meter with the bearer token in `MESH_METER_AUTH_TOKEN`. `--meter-tls-ca` and `--meter-tls-server-name` verify the meter.
 

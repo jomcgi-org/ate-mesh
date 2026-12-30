@@ -1133,16 +1133,19 @@ func TestSuspendDoesNotStopActivationResumedByAnotherClient(t *testing.T) {
 	<-inResume
 	requireCode(t, suspend(t.Context(), b, "v7"), codes.NotFound)
 	requireCode(t, <-done, codes.Aborted)
+	wantDemand(t, b, 0)
 	if f.state() != running || f.suspends != 0 {
 		t.Fatalf("state %s after %d suspends", f.state(), f.suspends)
 	}
 }
 
-// retrySetup makes the wait between two resumes short.
+// retrySetup makes the wait between two resumes short, and maps atespace dev to
+// a pool.
 func retrySetup(t *testing.T, state ateapi.ActorState, change func(*ateConfig)) (*ateBackend, *fakeControl) {
 	t.Helper()
 	base, f := setup(t, state)
 	cfg := base.cfg
+	cfg.PoolMap = map[string]poolRef{"dev": webPool}
 	if change != nil {
 		change(&cfg)
 	}
@@ -1152,6 +1155,13 @@ func retrySetup(t *testing.T, state ateapi.ActorState, change func(*ateConfig)) 
 	}
 	b.resumeBackoff, b.resumeBackoffLimit = time.Millisecond, 2*time.Millisecond
 	return b, f
+}
+
+// demandClock replaces the clock of the demand with one that the test moves.
+func demandClock(b *ateBackend) *atomic.Int64 {
+	var clock atomic.Int64
+	b.now = func() time.Time { return time.Unix(1999990000, clock.Load()) }
+	return &clock
 }
 
 func (f *fakeControl) refuse(fn func(n int, a *ateapi.Actor) error) {
@@ -1173,7 +1183,11 @@ func wake(ctx context.Context, b *ateBackend) error {
 
 func TestColdWakeWaitsForAWorker(t *testing.T) {
 	b, f := retrySetup(t, suspended, nil)
+	clock := demandClock(b)
+	wantDemand(t, b, 0)
 	f.refuse(func(n int, a *ateapi.Actor) error {
+		// The demand must exist before ATE looks for a worker.
+		wantDemand(t, b, 1)
 		switch n {
 		case 1:
 			return noWorker
@@ -1190,12 +1204,17 @@ func TestColdWakeWaitsForAWorker(t *testing.T) {
 	if n := f.resumeCount(); n != 3 {
 		t.Fatalf("got %d resumes", n)
 	}
+	clock.Store(int64(defaultWakeHandoffGrace - 1))
+	wantDemand(t, b, 1)
+	clock.Store(int64(defaultWakeHandoffGrace))
+	wantDemand(t, b, 0)
 }
 
 func TestRetryReturnsAnActorThatAnotherWakeResumed(t *testing.T) {
 	for _, code := range []codes.Code{codes.ResourceExhausted, codes.FailedPrecondition, codes.Aborted} {
 		t.Run(code.String(), func(t *testing.T) {
 			b, f := retrySetup(t, suspended, nil)
+			clock := demandClock(b)
 			f.refuse(func(_ int, a *ateapi.Actor) error {
 				a.Metadata.Version++
 				a.Status.State = running
@@ -1207,6 +1226,9 @@ func TestRetryReturnsAnActorThatAnotherWakeResumed(t *testing.T) {
 			if n := f.resumeCount(); n != 1 {
 				t.Fatalf("got %d resumes", n)
 			}
+			wantDemand(t, b, 1)
+			clock.Store(int64(defaultWakeHandoffGrace))
+			wantDemand(t, b, 0)
 		})
 	}
 }
@@ -1243,8 +1265,11 @@ func TestSuspendStopsAWakeThatWaitsForAWorker(t *testing.T) {
 				done <- err
 			}()
 			<-refused
+			wantDemand(t, b, 1)
 			requireCode(t, suspend(t.Context(), b, "v7"), codes.OK)
+			wantDemand(t, b, 0)
 			requireCode(t, <-done, codes.Aborted)
+			wantDemand(t, b, 0)
 			if n := f.resumeCount(); n != 1 || f.state() != suspended {
 				t.Fatalf("got %d resumes, state %s", n, f.state())
 			}
@@ -1256,6 +1281,7 @@ func TestSuspendStopsAWakeThatWaitsForAWorker(t *testing.T) {
 			if err := wake(t.Context(), b); err != nil {
 				t.Fatal(err)
 			}
+			wantDemand(t, b, 1)
 		})
 	}
 }
@@ -1284,6 +1310,7 @@ func TestSuspendAlsoStopsAnActorThatTheWakeResumed(t *testing.T) {
 	<-inResume
 	requireCode(t, suspend(t.Context(), b, "v7"), codes.OK)
 	requireCode(t, <-done, codes.Aborted)
+	wantDemand(t, b, 0)
 	if f.state() != suspended || f.suspends != 1 {
 		t.Fatalf("state %s after %d suspends", f.state(), f.suspends)
 	}
@@ -1313,6 +1340,7 @@ func TestSuspendRefusesUnrelatedActivationChangeDuringWake(t *testing.T) {
 	f.mu.Unlock()
 	requireCode(t, suspend(t.Context(), b, "v7"), codes.NotFound)
 	requireCode(t, <-done, codes.Aborted)
+	wantDemand(t, b, 0)
 	if f.state() != running || f.suspends != 0 {
 		t.Fatalf("state %s after %d suspends", f.state(), f.suspends)
 	}
@@ -1333,7 +1361,7 @@ func TestSuspendRefusesAnActivationThatChanged(t *testing.T) {
 	}
 }
 
-func TestAStaleWakeDoesNotResume(t *testing.T) {
+func TestAStaleWakeNeitherResumesNorHoldsDemand(t *testing.T) {
 	b, f := retrySetup(t, suspended, nil)
 	// A Suspend between the lookup and the resume.
 	gen := b.suspendCount()
@@ -1342,6 +1370,8 @@ func TestAStaleWakeDoesNotResume(t *testing.T) {
 	requireCode(t, suspend(t.Context(), b, "v7"), codes.OK)
 	_, err = b.resume(t.Context(), a, gen)
 	requireCode(t, err, codes.Aborted)
+	requireCode(t, b.holdDemand(a, &activeWake{}, gen, time.Minute), codes.Aborted)
+	wantDemand(t, b, 0)
 	if n := f.resumeCount(); n != 0 {
 		t.Fatalf("got %d resumes", n)
 	}
@@ -1368,6 +1398,10 @@ func TestPermanentResumeErrorEndsTheWait(t *testing.T) {
 			if n := f.resumeCount(); n != 2 {
 				t.Fatalf("got %d resumes", n)
 			}
+			wantDemand(t, b, 0)
+			if len(b.activeWakes) != 0 {
+				t.Fatal("a failed wake stayed registered")
+			}
 		})
 	}
 }
@@ -1379,15 +1413,22 @@ func TestActorDeletedDuringTheWaitEndsTheWait(t *testing.T) {
 		return noWorker
 	})
 	requireCode(t, wake(t.Context(), b), codes.NotFound)
+	wantDemand(t, b, 0)
 }
 
 func TestResumeTimeout(t *testing.T) {
 	b, f := retrySetup(t, suspended, func(cfg *ateConfig) { cfg.ResumeRetryTimeout = 50 * time.Millisecond })
+	clock := demandClock(b)
 	f.refuse(func(int, *ateapi.Actor) error { return noWorker })
 	requireCode(t, wake(t.Context(), b), codes.ResourceExhausted)
 	if n := f.resumeCount(); n < 2 {
 		t.Fatalf("got %d resumes", n)
 	}
+	// The caller tries again, so the pool can get its first worker meanwhile.
+	clock.Store(int64(defaultWakeDemandTTL - 1))
+	wantDemand(t, b, 1)
+	clock.Store(int64(defaultWakeDemandTTL))
+	wantDemand(t, b, 0)
 }
 
 func TestFlightTimeout(t *testing.T) {
@@ -1397,6 +1438,7 @@ func TestFlightTimeout(t *testing.T) {
 	f.resumeGate = make(chan struct{})
 	f.mu.Unlock()
 	requireCode(t, wake(t.Context(), b), codes.DeadlineExceeded)
+	wantDemand(t, b, 1)
 }
 
 // The caller of a cold wake has a shorter deadline than the resume. Its next
@@ -1413,6 +1455,7 @@ func TestCancelledCallerLeavesTheColdWakeRunning(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
 	requireCode(t, wake(ctx, b), codes.DeadlineExceeded)
+	wantDemand(t, b, 1)
 	joined := make(chan struct{}, 1)
 	done := make(chan error, 1)
 	go func() { done <- wake(&waiter{Context: t.Context(), joined: joined}, b) }()
@@ -1420,6 +1463,233 @@ func TestCancelledCallerLeavesTheColdWakeRunning(t *testing.T) {
 	free.Store(true)
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestActiveActorRaisesNoDemand(t *testing.T) {
+	ensure := func(b *ateBackend, id string) error {
+		_, err := b.EnsureActor(t.Context(), &meshv1.EnsureActorRequest{TenantId: "team", ActorId: id})
+		return err
+	}
+	for name, call := range map[string]func(*ateBackend) error{
+		"Wake":                func(b *ateBackend) error { return wake(t.Context(), b) },
+		"EnsureActor":         func(b *ateBackend) error { return ensure(b, "u1") },
+		"EnsureActor by name": func(b *ateBackend) error { return ensure(b, "coder/worker") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, f := retrySetup(t, running, nil)
+			clock := demandClock(b)
+			if err := call(b); err != nil {
+				t.Fatal(err)
+			}
+			wantDemand(t, b, 0)
+			// A warm call must not extend the grace of an earlier resume.
+			b.demand.hold(ateActor{space: "dev", uid: "u1"}, defaultWakeHandoffGrace)
+			clock.Store(int64(defaultWakeHandoffGrace - 1))
+			if err := call(b); err != nil {
+				t.Fatal(err)
+			}
+			wantDemand(t, b, 1)
+			clock.Store(int64(defaultWakeHandoffGrace))
+			wantDemand(t, b, 0)
+			if n := f.resumeCount(); n != 0 {
+				t.Fatalf("got %d resumes", n)
+			}
+		})
+	}
+}
+
+func TestSuspendClearsDemand(t *testing.T) {
+	b, _ := retrySetup(t, suspended, nil)
+	if err := wake(t.Context(), b); err != nil {
+		t.Fatal(err)
+	}
+	wantDemand(t, b, 1)
+	// A Suspend of an old activation changes nothing.
+	requireCode(t, suspend(t.Context(), b, "v7"), codes.NotFound)
+	wantDemand(t, b, 1)
+	requireCode(t, suspend(t.Context(), b, "v8"), codes.OK)
+	wantDemand(t, b, 0)
+	// The actor is already suspended, for example after a wake that timed out.
+	b.demand.hold(ateActor{space: "dev", uid: "u1"}, time.Minute)
+	requireCode(t, suspend(t.Context(), b, "v9"), codes.OK)
+	wantDemand(t, b, 0)
+}
+
+type beforeSuspendControl struct {
+	ateapi.ControlClient
+	run func()
+}
+
+func (c beforeSuspendControl) SuspendActor(ctx context.Context, req *ateapi.SuspendActorRequest, opts ...grpc.CallOption) (*ateapi.SuspendActorResponse, error) {
+	c.run()
+	return c.ControlClient.SuspendActor(ctx, req, opts...)
+}
+
+// A wake can begin after Suspend stopped the earlier ones. If it also ended, its
+// grace must not outlive the Suspend. If it still waits, it keeps its demand.
+func TestSuspendClearsOnlyIdleDemand(t *testing.T) {
+	for want, name := range []string{"ended", "waits"} {
+		t.Run(name, func(t *testing.T) {
+			b, f := retrySetup(t, running, nil)
+			a, err := b.lookup(t.Context(), "u1")
+			requireCode(t, err, codes.OK)
+			b.control = beforeSuspendControl{b.control, func() {
+				_, _, end, err := b.beginWake(t.Context(), a.uid, a.activation(), b.suspendCount())
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				b.demand.hold(a, time.Minute)
+				if name == "ended" {
+					end()
+				} else {
+					t.Cleanup(end)
+				}
+			}}
+			requireCode(t, suspend(t.Context(), b, "v7"), codes.OK)
+			wantDemand(t, b, want)
+			if f.state() != suspended {
+				t.Fatalf("state %s", f.state())
+			}
+		})
+	}
+}
+
+// A wake of an older generation can fail its fence while a wake of the current
+// one waits for a worker. Only the last wake that fails clears the demand.
+func TestFailedWakeKeepsTheDemandOfAnotherWake(t *testing.T) {
+	b, _ := retrySetup(t, suspended, nil)
+	a, err := b.lookup(t.Context(), "u1")
+	requireCode(t, err, codes.OK)
+	gen := b.suspendCount()
+	var wakes []*activeWake
+	for range 2 {
+		_, w, end, err := b.beginWake(t.Context(), a.uid, a.activation(), gen)
+		requireCode(t, err, codes.OK)
+		defer end()
+		wakes = append(wakes, w)
+	}
+	requireCode(t, b.holdDemand(a, wakes[0], gen, time.Minute), codes.OK)
+	requireCode(t, b.holdDemand(a, wakes[1], gen, time.Minute), codes.OK)
+	b.settleDemand(a, ateActor{}, wakes[0], gen, notFound)
+	wantDemand(t, b, 1)
+	b.settleDemand(a, ateActor{}, wakes[1], gen, notFound)
+	wantDemand(t, b, 0)
+}
+
+// The result of a wake that a Suspend replaced must not touch the demand of a
+// later wake.
+func TestStaleWakeLeavesTheDemandOfALaterWake(t *testing.T) {
+	for _, result := range []error{nil, noWorker, notFound} {
+		b, _ := retrySetup(t, suspended, nil)
+		clock := demandClock(b)
+		a, err := b.lookup(t.Context(), "u1")
+		requireCode(t, err, codes.OK)
+		gen := b.suspendCount()
+		requireCode(t, suspend(t.Context(), b, "v7"), codes.OK)
+		requireCode(t, b.holdDemand(a, &activeWake{}, b.suspendCount(), time.Minute), codes.OK)
+		b.settleDemand(a, ateActor{}, &activeWake{}, gen, result)
+		clock.Store(int64(time.Minute - 1))
+		wantDemand(t, b, 1)
+		clock.Store(int64(time.Minute))
+		wantDemand(t, b, 0)
+	}
+}
+
+// Wakes and Suspends race on one actor. At the end, a Suspend must leave no
+// demand behind.
+func TestWakeAndSuspendRaceLeavesNoDemand(t *testing.T) {
+	b, f := retrySetup(t, suspended, nil)
+	f.refuse(func(n int, _ *ateapi.Actor) error {
+		if n%3 == 0 {
+			return noWorker
+		}
+		return nil
+	})
+	activation := func() string {
+		ep, err := b.ResolveEndpoint(t.Context(), &meshv1.ResolveEndpointRequest{TenantId: "team", ActorUid: "u1"})
+		if err != nil {
+			return "unknown"
+		}
+		return ep.RuntimeBinding.ActivationId
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 25 {
+				_, _ = b.Wake(t.Context(), &meshv1.WakeRequest{TenantId: "team", ActorUid: "u1", ActivationId: activation()})
+				_, _ = b.EnsureActor(t.Context(), &meshv1.EnsureActorRequest{TenantId: "team", ActorId: "u1"})
+			}
+		})
+		wg.Go(func() {
+			for range 25 {
+				_ = suspend(t.Context(), b, activation())
+			}
+		})
+	}
+	wg.Wait()
+	requireCode(t, suspend(t.Context(), b, activation()), codes.OK)
+	wantDemand(t, b, 0)
+	if len(b.activeWakes) != 0 {
+		t.Fatalf("%d actors still have active wakes", len(b.activeWakes))
+	}
+}
+
+func TestDemandCountsActorsAndNotWakes(t *testing.T) {
+	b, f := retrySetup(t, suspended, nil)
+	f.mu.Lock()
+	f.actors["second"] = &ateapi.Actor{
+		Metadata: &ateapi.ResourceMetadata{Atespace: "dev", Name: "second", Uid: "u2", Version: 3},
+		Status:   &ateapi.ActorStatus{State: suspended},
+	}
+	f.mu.Unlock()
+	var hold atomic.Bool
+	hold.Store(true)
+	refused := make(chan string, 100)
+	f.refuse(func(_ int, a *ateapi.Actor) error {
+		if !hold.Load() {
+			return nil
+		}
+		select {
+		case refused <- a.Metadata.Uid:
+		default:
+		}
+		return noWorker
+	})
+	done := make(chan error, 6)
+	for range 3 {
+		for uid, activation := range map[string]string{"u1": "v7", "u2": "v3"} {
+			go func() {
+				_, err := b.Wake(t.Context(), &meshv1.WakeRequest{TenantId: "team", ActorUid: uid, ActivationId: activation})
+				done <- err
+			}()
+		}
+	}
+	for seen := map[string]bool{}; len(seen) < 2; {
+		seen[<-refused] = true
+	}
+	wantDemand(t, b, 2)
+	hold.Store(false)
+	for range 6 {
+		requireCode(t, <-done, codes.OK)
+	}
+	wantDemand(t, b, 2)
+}
+
+func TestWakeWithoutAPoolRaisesNoDemand(t *testing.T) {
+	b, f := retrySetup(t, suspended, func(cfg *ateConfig) { cfg.PoolMap = nil })
+	f.refuse(func(n int, _ *ateapi.Actor) error {
+		if n == 1 {
+			return noWorker
+		}
+		return nil
+	})
+	if err := wake(t.Context(), b); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.demand.entries) != 0 {
+		t.Fatal("an atespace without a pool raised demand")
 	}
 }
 
@@ -1559,6 +1829,11 @@ func TestATEConfig(t *testing.T) {
 		},
 		"service caller name":  func(c *ateConfig) { c.ServiceCallers = map[string]string{"apps": "coder"} },
 		"negative retry limit": func(c *ateConfig) { c.ResumeRetryTimeout = -time.Second },
+		"negative demand TTL":  func(c *ateConfig) { c.WakeDemandTTL = -time.Second },
+		"negative grace":       func(c *ateConfig) { c.WakeHandoffGrace = -time.Second },
+		"metric name":          func(c *ateConfig) { c.WakeDemandMetric = "wake-demand" },
+		"pool without a zone":  func(c *ateConfig) { c.PoolMap = map[string]poolRef{"other": webPool} },
+		"pool name":            func(c *ateConfig) { c.PoolMap = map[string]poolRef{"dev": {"apps", ""}} },
 	} {
 		cfg := base.cfg
 		change(&cfg)
@@ -1568,6 +1843,9 @@ func TestATEConfig(t *testing.T) {
 	}
 	if base.cfg.ResumeRetryTimeout != 90*time.Second || base.flightTimeout != 100*time.Second {
 		t.Fatalf("defaults: retry %s, flight %s", base.cfg.ResumeRetryTimeout, base.flightTimeout)
+	}
+	if base.cfg.WakeDemandTTL != 120*time.Second || base.cfg.WakeHandoffGrace != 45*time.Second || base.cfg.WakeDemandMetric != "mesh_substrate_wake_demand" {
+		t.Fatalf("demand defaults: %+v", base.cfg)
 	}
 	cfg := base.cfg
 	cfg.ResumeRetryTimeout = time.Second
@@ -1631,6 +1909,7 @@ func TestWakeRetryFencesNewerSuspendedGeneration(t *testing.T) {
 	})
 	_, err := b.Wake(t.Context(), &meshv1.WakeRequest{TenantId: "team", ActorUid: "u1", ActivationId: "v7"})
 	requireCode(t, err, codes.NotFound)
+	wantDemand(t, b, 0)
 	if n := f.resumeCount(); n != 1 {
 		t.Fatalf("got %d resumes, want 1", n)
 	}
@@ -1680,12 +1959,14 @@ func TestSuspendDoesNotClaimNewerGenerationDuringResumingPoll(t *testing.T) {
 	wakeDone := make(chan error, 1)
 	go func() { wakeDone <- wake(t.Context(), b) }()
 	<-inPoll
+	wantDemand(t, b, 1) // RESUMING still needs its worker.
 	suspendDone := make(chan error, 1)
 	go func() { suspendDone <- suspend(t.Context(), b, "v7") }()
 	time.Sleep(10 * time.Millisecond)
 	close(releasePoll)
 	requireCode(t, <-suspendDone, codes.NotFound)
 	requireCode(t, <-wakeDone, codes.Aborted)
+	wantDemand(t, b, 0)
 	if f.suspends != 0 {
 		t.Fatalf("Suspend must not stop unrelated generation 2, got %d suspends", f.suspends)
 	}
@@ -1710,4 +1991,201 @@ func (c *resumingRaceControl) GetActor(ctx context.Context, req *ateapi.GetActor
 		return c.onGet(ctx, req, opts...)
 	}
 	return c.ControlClient.GetActor(ctx, req, opts...)
+}
+
+// A delayed SuspendActor response must not erase the handoff grace of a newer
+// wake that ran after stopWakes and finished before SuspendActor returned.
+func TestSuspendDelayedResponsePreservesNewerWakeDemand(t *testing.T) {
+	b, f := retrySetup(t, running, nil)
+	orig := b.control
+	inSuspend := make(chan struct{})
+	releaseSuspend := make(chan struct{})
+	b.control = &suspendRaceControl{
+		ControlClient: orig,
+		onSuspend: func(ctx context.Context, req *ateapi.SuspendActorRequest, opts ...grpc.CallOption) (*ateapi.SuspendActorResponse, error) {
+			resp, err := orig.SuspendActor(ctx, req, opts...)
+			close(inSuspend)
+			<-releaseSuspend
+			return resp, err
+		},
+	}
+
+	suspendDone := make(chan error, 1)
+	go func() { suspendDone <- suspend(t.Context(), b, "v7") }()
+	select {
+	case <-inSuspend:
+	case err := <-suspendDone:
+		t.Fatalf("suspend returned before SuspendActor: %v", err)
+	}
+
+	// ATE has already suspended the actor while Suspend's RPC response is still
+	// in flight; a newer wake succeeds and sets handoff grace.
+	f.mu.Lock()
+	suspendedAct := f.actors["worker"].GetMetadata().GetVersion()
+	f.mu.Unlock()
+	if _, err := b.Wake(t.Context(), &meshv1.WakeRequest{
+		TenantId: "team", ActorUid: "u1", ActivationId: fmt.Sprintf("v%d", suspendedAct),
+	}); err != nil {
+		t.Fatalf("subsequent wake: %v", err)
+	}
+	wantDemand(t, b, 1)
+
+	close(releaseSuspend)
+	if err := <-suspendDone; err != nil {
+		t.Fatalf("suspend: %v", err)
+	}
+	// Delayed Suspend response must preserve the newer wake's handoff grace.
+	wantDemand(t, b, 1)
+}
+
+type suspendRaceControl struct {
+	ateapi.ControlClient
+	onSuspend func(context.Context, *ateapi.SuspendActorRequest, ...grpc.CallOption) (*ateapi.SuspendActorResponse, error)
+}
+
+func (c *suspendRaceControl) SuspendActor(ctx context.Context, req *ateapi.SuspendActorRequest, opts ...grpc.CallOption) (*ateapi.SuspendActorResponse, error) {
+	if c.onSuspend != nil {
+		return c.onSuspend(ctx, req, opts...)
+	}
+	return c.ControlClient.SuspendActor(ctx, req, opts...)
+}
+
+// A failed wake that finishes after a concurrent EnsureActor has already
+// succeeded and unregistered must not clear EnsureActor's handoff grace.
+func TestFailedWakePreservesConcurrentEnsureActorGrace(t *testing.T) {
+	b, _ := retrySetup(t, suspended, nil)
+	b.cfg.TemplateMap = map[string]*ateapi.ObjectRef{"coder": {Atespace: "dev", Name: "base"}}
+	orig := b.control
+	inFirstResume := make(chan struct{})
+	releaseFirstResume := make(chan struct{})
+	var calls atomic.Int32
+	b.control = &ensureRaceControl{
+		ControlClient: orig,
+		onResume: func(ctx context.Context, req *ateapi.ResumeActorRequest, opts ...grpc.CallOption) (*ateapi.ResumeActorResponse, error) {
+			if calls.Add(1) == 1 {
+				close(inFirstResume)
+				<-releaseFirstResume
+				return nil, status.Error(codes.PermissionDenied, "permanent failure")
+			}
+			return orig.ResumeActor(ctx, req, opts...)
+		},
+	}
+
+	wakeDone := make(chan error, 1)
+	go func() {
+		_, err := b.Wake(t.Context(), &meshv1.WakeRequest{TenantId: "team", ActorUid: "u1", ActivationId: "v7"})
+		wakeDone <- err
+	}()
+	<-inFirstResume
+	wantDemand(t, b, 1)
+
+	// EnsureActor resumes the same actor, succeeds, sets handoff grace, and
+	// unregisters from activeWakes before the first Wake returns its error.
+	if _, err := b.EnsureActor(t.Context(), &meshv1.EnsureActorRequest{
+		TenantId: "team", ActorId: "u1",
+	}); err != nil {
+		t.Fatalf("EnsureActor: %v", err)
+	}
+	wantDemand(t, b, 1)
+
+	close(releaseFirstResume)
+	requireCode(t, <-wakeDone, codes.PermissionDenied)
+	// The older failed Wake must not erase EnsureActor's handoff grace.
+	wantDemand(t, b, 1)
+}
+
+type ensureRaceControl struct {
+	ateapi.ControlClient
+	onResume func(context.Context, *ateapi.ResumeActorRequest, ...grpc.CallOption) (*ateapi.ResumeActorResponse, error)
+}
+
+func (c *ensureRaceControl) ResumeActor(ctx context.Context, req *ateapi.ResumeActorRequest, opts ...grpc.CallOption) (*ateapi.ResumeActorResponse, error) {
+	if c.onResume != nil {
+		return c.onResume(ctx, req, opts...)
+	}
+	return c.ControlClient.ResumeActor(ctx, req, opts...)
+}
+
+// A delayed SuspendActor response must also preserve pending demand from a
+// newer wake on the suspended version that exhausted retries waiting for a
+// worker and unregistered before SuspendActor returned.
+func TestSuspendDelayedResponsePreservesEqualVersionPendingDemand(t *testing.T) {
+	b, f := retrySetup(t, running, func(cfg *ateConfig) {
+		cfg.ResumeRetryTimeout = 10 * time.Millisecond
+	})
+	orig := b.control
+	inSuspend := make(chan struct{})
+	releaseSuspend := make(chan struct{})
+	b.control = &suspendRaceControl{
+		ControlClient: orig,
+		onSuspend: func(ctx context.Context, req *ateapi.SuspendActorRequest, opts ...grpc.CallOption) (*ateapi.SuspendActorResponse, error) {
+			resp, err := orig.SuspendActor(ctx, req, opts...)
+			close(inSuspend)
+			<-releaseSuspend
+			return resp, err
+		},
+	}
+
+	suspendDone := make(chan error, 1)
+	go func() { suspendDone <- suspend(t.Context(), b, "v7") }()
+	select {
+	case <-inSuspend:
+	case err := <-suspendDone:
+		t.Fatalf("suspend returned before SuspendActor: %v", err)
+	}
+
+	// ATE already suspended to v8; a newer wake retries against v8, finds no
+	// worker, keeps its pending demand TTL, and returns ResourceExhausted.
+	f.refuse(func(_ int, _ *ateapi.Actor) error { return noWorker })
+	f.mu.Lock()
+	suspendedVer := f.actors["worker"].GetMetadata().GetVersion()
+	f.mu.Unlock()
+	_, err := b.Wake(t.Context(), &meshv1.WakeRequest{
+		TenantId: "team", ActorUid: "u1", ActivationId: fmt.Sprintf("v%d", suspendedVer),
+	})
+	requireCode(t, err, codes.ResourceExhausted)
+	wantDemand(t, b, 1)
+
+	close(releaseSuspend)
+	if err := <-suspendDone; err != nil {
+		t.Fatalf("suspend: %v", err)
+	}
+	// Delayed Suspend response must not erase the equal-version pending demand.
+	wantDemand(t, b, 1)
+}
+
+// A stale wake that read an older suspended version before EnsureActor resumed
+// the actor to a higher version must neither overwrite EnsureActor's grace with
+// a higher revision nor clear it on permanent failure.
+func TestStaleWakeCannotOverwriteNewerVersionGrace(t *testing.T) {
+	b, _ := retrySetup(t, suspended, nil)
+	clock := demandClock(b)
+	gen := b.suspendCount()
+	staleActor, err := b.lookup(t.Context(), "u1") // version 7, suspended
+	requireCode(t, err, codes.OK)
+
+	// EnsureActor resumes the actor to version 8 and sets handoff grace (45s).
+	if _, err := b.EnsureActor(t.Context(), &meshv1.EnsureActorRequest{
+		TenantId: "team", ActorId: "u1",
+	}); err != nil {
+		t.Fatalf("EnsureActor: %v", err)
+	}
+	wantDemand(t, b, 1)
+
+	// Now the stale wake (holding version 7) attempts to holdDemand and then
+	// fails permanently. It must neither extend/overwrite grace nor clear it.
+	_, w, end, err := b.beginWake(t.Context(), staleActor.uid, staleActor.activation(), gen)
+	requireCode(t, err, codes.OK)
+	defer end()
+	requireCode(t, b.holdDemand(staleActor, w, gen, time.Hour), codes.OK)
+	if w.demandRev != 0 {
+		t.Fatalf("stale hold should be ignored, got rev %d", w.demandRev)
+	}
+	b.settleDemand(staleActor, ateActor{}, w, gen, status.Error(codes.PermissionDenied, "permanent"))
+	wantDemand(t, b, 1)
+	// Grace still expires at WakeHandoffGrace (45s), not the stale 1h TTL.
+	clock.Store(int64(b.cfg.WakeHandoffGrace - time.Second))
+	wantDemand(t, b, 1)
+	clock.Store(int64(b.cfg.WakeHandoffGrace))
+	wantDemand(t, b, 0)
 }
