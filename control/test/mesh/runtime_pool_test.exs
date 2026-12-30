@@ -194,6 +194,24 @@ defmodule Mesh.RuntimePoolTest do
     eventually(fn -> victim.ref not in refs(opts) and length(channels(opts)) == 3 end)
   end
 
+  test "a call skips a dead channel that the pool and the library still list", ctx do
+    opts = pool(ctx, "127.0.0.1:#{serve()}", check_ms: 60_000)
+    full(opts)
+    [victim | _] = channels(opts)
+    [{owner, _}] = Registry.lookup(GRPC.Client.Registry, {GRPC.Client.Connection, victim.ref})
+    # Neither process can remove or renew the channel, so the calls must see it.
+    for name <- [owner, opts[:pool]], do: :ok = :sys.suspend(name)
+    pid = victim.adapter_payload.conn_pid
+    monitor = Process.monitor(pid)
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
+
+    for _ <- 1..12, do: assert({:ok, _} = Runtime.lookup_route("t", "web", opts))
+    assert victim.ref in refs(opts)
+    for name <- [owner, opts[:pool]], do: :ok = :sys.resume(name)
+    eventually(fn -> victim.ref not in refs(opts) and length(channels(opts)) == 3 end)
+  end
+
   test "a server that never answers costs one deadline and its channel", ctx do
     opts = pool(ctx, "127.0.0.1:#{serve()}", check_ms: 60_000)
     full(opts)

@@ -9,7 +9,8 @@ defmodule Mesh.Adapter.GRPC.Unary do
   a message for each frame. On a host that sleeps between requests, each of
   these steps adds a wakeup. The caller encodes and decodes the messages.
 
-  A `GRPC.RPCError` is an answer. Each other error means that no complete answer
+  A `GRPC.RPCError` for which `answer?/1` is true is an answer. The library makes
+  others itself, for a channel without a live process. Each other error means that no complete answer
   came: `:timeout` after the deadline and a margin, else the loss of the call.
   A closed connection keeps its process, as in the Mint adapter.
 
@@ -25,7 +26,13 @@ defmodule Mesh.Adapter.GRPC.Unary do
 
   # The server enforces the deadline first. Past this margin the call is lost.
   @grace_ms 500
+  @refused "the server refused the call"
+  @malformed "malformed response"
   @settings [initial_window_size: 8_000_000, max_frame_size: 8_000_000]
+
+  @doc "Return true if the error came from the server, so a repeat is useless."
+  def answer?(%RPCError{message: message}), do: message in [@refused, @malformed]
+  def answer?(_), do: false
 
   @impl GRPC.Client.Adapter
   def connect(%{host: host, port: port} = channel, opts) do
@@ -91,7 +98,7 @@ defmodule Mesh.Adapter.GRPC.Unary do
 
   defp status(_, {_, value}) when value != "0" do
     case Integer.parse(value) do
-      {code, ""} -> {:error, RPCError.exception(code, "the server refused the call")}
+      {code, ""} -> {:error, RPCError.exception(code, @refused)}
       _ -> malformed()
     end
   end
@@ -99,7 +106,7 @@ defmodule Mesh.Adapter.GRPC.Unary do
   # An answer without a gRPC status comes from a proxy or a broken server.
   defp status(code, _), do: {:error, {:http_status, code}}
 
-  defp malformed, do: {:error, RPCError.exception(:internal, "malformed response")}
+  defp malformed, do: {:error, RPCError.exception(:internal, @malformed)}
 
   @impl GRPC.Client.Adapter
   def send_headers(_, _), do: raise(ArgumentError, "unary calls only")

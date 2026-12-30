@@ -177,16 +177,16 @@ defmodule Mesh.Adapter.GRPC do
         {:error, :timeout}
 
       channel && trusted?.(channel) ->
-        case call.(channel, left) do
-          {:error, reason} when not is_struct(reason, GRPC.RPCError) ->
+        with {:error, reason} = error <- call.(channel, left) do
+          if Unary.answer?(reason) do
+            error
+          else
             Pool.report(opts[:pool], channel.ref, reason)
 
             if reason == :timeout,
               do: {:error, :timeout},
               else: dispatch(call, trusted?, opts, deadline, [channel.ref | tried])
-
-          result ->
-            result
+          end
         end
 
       true ->
