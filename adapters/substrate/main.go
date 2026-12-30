@@ -206,28 +206,16 @@ func newRPCServer(auth grpc.UnaryServerInterceptor, certFile, keyFile, caFile st
 	return grpc.NewServer(interceptor, grpc.Creds(creds)), nil
 }
 
-func dialMeter(endpoint, caFile, serverName string) (*grpc.ClientConn, error) {
-	tlsConfig := &tls.Config{
-		MinVersion: tls.VersionTLS13,
-		ServerName: serverName,
-	}
-	if caFile != "" {
-		pem, err := os.ReadFile(caFile)
-		if err != nil {
-			return nil, fmt.Errorf("read -meter-tls-ca: %w", err)
-		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("no CA certificates in -meter-tls-ca")
-		}
-		tlsConfig.RootCAs = pool
-	}
-	return grpc.NewClient(endpoint, grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)))
-}
+const (
+	modeAdapter   = "adapter"
+	modeCollector = "cgroup-collector"
+)
 
 // options holds the flags of the adapter. live selects the ATE backend instead
 // of the fixture.
 type options struct {
+	mode string
+
 	tlsCert, tlsKey, tlsCA string
 	authToken, listen      string
 	dev                    bool
@@ -241,11 +229,13 @@ type options struct {
 
 	metricsListen string
 
-	meterEndpoint, meterCA, meterServerName, meterToken string
+	meter     meterOptions
+	ingest    ingestOptions
+	collector collectorOptions
 }
 
 // fixtureFlags also apply without a live backend. Any other flag selects one.
-var fixtureFlags = []string{"tls-cert", "tls-key", "tls-ca", "auth-token", "allow-insecure-local", "listen", "fixture"}
+var fixtureFlags = []string{"mode", "tls-cert", "tls-key", "tls-ca", "auth-token", "allow-insecure-local", "listen", "fixture"}
 
 func parseOptions(args []string, getenv func(string) string, stderr io.Writer) (*options, error) {
 	o := &options{}
@@ -257,6 +247,8 @@ func parseOptions(args []string, getenv func(string) string, stderr io.Writer) (
 		o.live = o.live || value != ""
 		fs.StringVar(p, name, value, usage+" (env "+variable+")")
 	}
+
+	fs.StringVar(&o.mode, "mode", modeAdapter, "adapter serves the mesh RPCs; cgroup-collector sends the cgroup counters of this node")
 
 	fs.StringVar(&o.tlsCert, "tls-cert", "", "gRPC server certificate chain (PEM)")
 	fs.StringVar(&o.tlsKey, "tls-key", "", "gRPC server private key (PEM)")
@@ -304,13 +296,38 @@ func parseOptions(args []string, getenv func(string) string, stderr io.Writer) (
 	fs.StringVar(&o.services.caFile, "kube-ca", "", "CA bundle (PEM) of the Kubernetes API")
 	fs.StringVar(&o.services.bearerFile, "kube-bearer-file", "", "token file for the Kubernetes API, read on each call")
 
-	fs.StringVar(&o.meterEndpoint, "meter-endpoint", "", "TLS gRPC meter target (host:port) for trusted JSON samples on stdin")
-	fs.StringVar(&o.meterCA, "meter-tls-ca", "", "CA bundle (PEM) for -meter-endpoint (default system roots)")
-	fs.StringVar(&o.meterServerName, "meter-tls-server-name", "", "TLS server name override for -meter-endpoint")
+	fs.StringVar(&o.meter.endpoint, "meter-endpoint", "", "TLS gRPC meter target (host:port) for the compute samples of stdin and --compute-ingest-listen")
+	fs.StringVar(&o.meter.tokenFile, "meter-auth-token-file", "", "bearer token file for -meter-endpoint, read on each call; replaces MESH_METER_AUTH_TOKEN")
+	fs.StringVar(&o.meter.caFile, "meter-tls-ca", "", "CA bundle (PEM) for -meter-endpoint (default system roots)")
+	fs.StringVar(&o.meter.serverName, "meter-tls-server-name", "", "TLS server name override for -meter-endpoint")
+	fs.StringVar(&o.meter.certFile, "meter-tls-cert", "", "client certificate chain (PEM) for -meter-endpoint")
+	fs.StringVar(&o.meter.keyFile, "meter-tls-key", "", "client private key (PEM) for -meter-endpoint")
+
+	ingestCallers := o.ingest.defineFlags(fs)
+	o.collector.defineFlags(fs, getenv)
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
-	fs.Visit(func(f *flag.Flag) { o.live = o.live || !slices.Contains(fixtureFlags, f.Name) })
+	var set []string
+	fs.Visit(func(f *flag.Flag) { set = append(set, f.Name) })
+	switch o.mode {
+	case modeCollector:
+		// The variables of a live backend do not apply to a collector.
+		o.live = false
+		if err := o.collector.finish(set, o.dev, getenv); err != nil {
+			return nil, err
+		}
+		return o, nil
+	case modeAdapter:
+	default:
+		return nil, fmt.Errorf("invalid --mode %q: expected %s or %s", o.mode, modeAdapter, modeCollector)
+	}
+	for _, name := range set {
+		if slices.Contains(collectorFlags, name) {
+			return nil, fmt.Errorf("--%s applies only to --mode=%s", name, modeCollector)
+		}
+		o.live = o.live || !slices.Contains(fixtureFlags, name)
+	}
 	if o.authToken == "" {
 		o.authToken = getenv("MESH_ADAPTER_AUTH_TOKEN")
 	}
@@ -354,8 +371,8 @@ func parseOptions(args []string, getenv func(string) string, stderr io.Writer) (
 	if o.backend.PoolMap, err = parsePoolMap(*pools); err != nil {
 		return nil, fmt.Errorf("invalid --pool-map: %w", err)
 	}
-	if !metricName.MatchString(o.backend.WakeDemandMetric) {
-		return nil, fmt.Errorf("invalid --wake-demand-metric %q", o.backend.WakeDemandMetric)
+	if err := validateDemandMetric(o.backend.WakeDemandMetric); err != nil {
+		return nil, fmt.Errorf("invalid --wake-demand-metric: %w", err)
 	}
 	// The backend reads zero as its default, which a flag must not hide.
 	if o.backend.WakeDemandTTL <= 0 || o.backend.WakeHandoffGrace <= 0 {
@@ -367,10 +384,16 @@ func parseOptions(args []string, getenv func(string) string, stderr io.Writer) (
 			return nil, errors.New("the variable of --ate-api-token-env does not hold a bearer token")
 		}
 	}
-	if o.meterEndpoint != "" {
-		if o.meterToken = getenv("MESH_METER_AUTH_TOKEN"); o.meterToken == "" || strings.ContainsAny(o.meterToken, " \t\r\n") {
-			return nil, errors.New("--meter-endpoint requires a valid MESH_METER_AUTH_TOKEN")
+	if (o.meter.certFile == "") != (o.meter.keyFile == "") {
+		return nil, errors.New("--meter-tls-cert and --meter-tls-key require each other")
+	}
+	if o.meter.endpoint != "" && o.meter.tokenFile == "" {
+		if o.meter.token = getenv("MESH_METER_AUTH_TOKEN"); o.meter.token == "" || strings.ContainsAny(o.meter.token, " \t\r\n") {
+			return nil, errors.New("--meter-endpoint requires --meter-auth-token-file or a valid MESH_METER_AUTH_TOKEN")
 		}
+	}
+	if err := o.ingest.finish(set, *ingestCallers, o, getenv); err != nil {
+		return nil, err
 	}
 	return o, nil
 }
@@ -414,18 +437,17 @@ func newLiveBackend(ctx context.Context, o *options, stdin io.Reader) (*ateBacke
 	}
 	if len(o.backend.ServiceCallers) > 0 {
 		if b.serviceVerifier, err = newKubeServiceVerifier(o.services); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("invalid --service-callers: %w", err)
 		}
 	}
-	if o.meterEndpoint != "" {
-		meterConn, err := dialMeter(o.meterEndpoint, o.meterCA, o.meterServerName)
+	if o.meter.endpoint != "" {
+		meterConn, err := dialMeter(o.meter)
 		if err != nil {
 			return nil, fmt.Errorf("invalid meter endpoint: %w", err)
 		}
-		meter := &computeMeter{tenant: o.backend.TenantID, client: meshv1.NewMeterServiceClient(meterConn)}
+		b.meter = &computeMeter{tenant: o.backend.TenantID, client: meshv1.NewMeterServiceClient(meterConn)}
 		go func() {
-			ctx := metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+o.meterToken)
-			if err := meter.streamComputeSamples(ctx, stdin); err != nil && ctx.Err() == nil {
+			if err := b.meter.streamComputeSamples(ctx, stdin); err != nil && ctx.Err() == nil {
 				log.Printf("compute sample stream stopped (%s)", status.Code(err))
 			}
 		}()
@@ -458,13 +480,16 @@ const metricsDrainTimeout = 5 * time.Second
 
 // serveHTTP runs the metrics server until ctx ends, and then drains it.
 func serveHTTP(ctx context.Context, listener net.Listener, handler http.Handler) error {
-	srv := &http.Server{
+	return runHTTPServer(ctx, listener, &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,
 		IdleTimeout:       60 * time.Second,
-	}
+	})
+}
+
+func runHTTPServer(ctx context.Context, listener net.Listener, srv *http.Server) error {
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(listener) }()
 	select {
@@ -476,11 +501,15 @@ func serveHTTP(ctx context.Context, listener net.Listener, handler http.Handler)
 		if srv.Shutdown(drain) != nil {
 			srv.Close()
 		}
+		<-done // Serve closes the listener, also when it starts after Shutdown
 		return nil
 	}
 }
 
 func run(ctx context.Context, o *options, stdin io.Reader, stdout io.Writer) error {
+	if o.mode == modeCollector {
+		return runCollector(ctx, o.collector)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	listener, err := net.Listen("tcp", o.listen)
@@ -504,6 +533,15 @@ func run(ctx context.Context, o *options, stdin io.Reader, stdout io.Writer) err
 			return err
 		}
 		adapter = b
+		var metrics []func(*bytes.Buffer)
+		if o.ingest.listen != "" {
+			ingest, stopIngest, err := startComputeIngest(ctx, o, b)
+			if err != nil {
+				return err
+			}
+			defer stopIngest()
+			metrics = append(metrics, ingest.writeMetrics)
+		}
 		if o.metricsListen != "" {
 			web, err := net.Listen("tcp", o.metricsListen)
 			if err != nil {
@@ -515,7 +553,7 @@ func run(ctx context.Context, o *options, stdin io.Reader, stdout io.Writer) err
 			defer stop()
 			done := make(chan error, 1)
 			go func() {
-				done <- serveHTTP(webCtx, web, b.demand.handler())
+				done <- serveHTTP(webCtx, web, b.demand.handler(metrics...))
 				cancel()
 			}()
 			stopMetrics = func() error {

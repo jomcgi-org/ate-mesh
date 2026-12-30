@@ -174,7 +174,7 @@ Without a live setting, the adapter serves the example fixture. One live flag or
 | `--pool-map` | JSON object of atespace to WorkerPool, for example `{"dev":{"namespace":"apps","pool":"web"}}`. Each atespace must be in `--zone-map`. |
 | `--wake-demand-ttl` | How long a wake without a worker keeps the demand of its pool. The default is `120s`. Keep it above `--resume-retry-timeout`. |
 | `--wake-handoff-grace` | How long a resumed actor keeps the demand of its pool. The default is `45s`. |
-| `--wake-demand-metric` | Name of the demand gauge. The default is `mesh_substrate_wake_demand`. |
+| `--wake-demand-metric` | Name of the demand gauge. The default is `mesh_substrate_wake_demand`. `mesh_substrate_compute_samples_total` is reserved. |
 
 The adapter reads its server certificate, client CAs and control API certificates again for each new connection, so their rotation needs no restart.
 
@@ -204,7 +204,105 @@ mesh_substrate_wake_demand{pool_namespace="apps",pool="web",source="pending"} 1
 
 Idle pools report `0`, so an autoscaler always finds the series. The labels never name an actor. Each adapter replica reports only its own wakes, so summing across replicas is an approximation that can double-count an actor if retries land on multiple replicas during the demand TTL or handoff grace window. The listener has no TLS or authentication: permit only the metrics scraper and the kubelet to reach it.
 
-**Compute samples.** `--meter-endpoint` sends the JSON samples on stdin to a TLS meter with the bearer token in `MESH_METER_AUTH_TOKEN`. `--meter-tls-ca` and `--meter-tls-server-name` verify the meter.
+**Compute samples.** `--meter-endpoint` names the TLS meter for compute usage. The adapter sends it the JSON samples on stdin and the usage from [cgroup collectors](#collect-sandbox-cpu-and-memory).
+
+| Flag (environment variable) | Purpose |
+| --- | --- |
+| `--meter-endpoint` | gRPC target of the meter (`host:port`). The connection always uses TLS 1.3. |
+| `--meter-auth-token-file` | File with the bearer token, for example a projected ServiceAccount token. The adapter reads it on each call. It has precedence over `MESH_METER_AUTH_TOKEN`, and no call leaves while the file is absent or empty. |
+| (`MESH_METER_AUTH_TOKEN`) | Static bearer token. Set it or `--meter-auth-token-file`. |
+| `--meter-tls-ca`, `--meter-tls-server-name` | CA bundle and TLS server name of the meter. The defaults are the system roots and the target host. |
+| `--meter-tls-cert`, `--meter-tls-key` | Optional client certificate for a meter with mutual TLS. |
+
+### Collect sandbox CPU and memory
+
+The Substrate adapter image also holds a node collector. Run it as a DaemonSet with `--mode=cgroup-collector`. It reads the cgroup counters of each gVisor sandbox on its node and sends them to `--compute-ingest-listen` of the Substrate adapter, which attributes them to an activation:
+
+```mermaid
+flowchart LR
+  Leaf["Host cgroup v2 leaf<br/>actor-uid-_sandbox"] -->|"read-only"| Collector["cgroup-collector<br/>(each node)"]
+  Collector -->|"HTTPS + node-bound token"| Ingest["substrate-adapter<br/>compute ingest"]
+  Ingest -->|"TokenReview"| Kube["Kubernetes API"]
+  Ingest -->|"GetActor: running, same pod and node?"| ATE["Substrate API"]
+  Ingest -->|"EmitUsage (InfraUsage)"| Meter["Meter adapter"]
+```
+
+The sandbox never reports its own usage. A failure of the collector, the ingest or the meter does not affect the Runtime and Provisioner RPCs. See [Observing infrastructure usage](metering.md#observing-infrastructure-usage) for the meaning of each unit.
+
+**Ingest.** Add these flags to a live `substrate-adapter`. The listener needs `--meter-endpoint`, TLS and at least one way to authenticate a collector:
+
+```bash
+substrate-adapter ... \
+  --meter-endpoint=meter.example:50052 --meter-tls-ca=/run/meter/ca.crt \
+  --meter-auth-token-file=/var/run/secrets/mesh-meter/token \
+  --compute-ingest-listen=0.0.0.0:8443 \
+  --compute-ingest-tls-cert=/etc/ingest/tls.crt --compute-ingest-tls-key=/etc/ingest/tls.key \
+  --collector-callers=monitoring/mesh-cgroup-collector --collector-token-audience=mesh-compute-ingest \
+  --kube-tokenreview-url=https://kubernetes.default.svc/apis/authentication.k8s.io/v1/tokenreviews \
+  --kube-ca=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt \
+  --kube-bearer-file=/var/run/secrets/kubernetes.io/serviceaccount/token
+```
+
+| Flag (environment variable) | Purpose |
+| --- | --- |
+| `--compute-ingest-listen` | Address of the HTTPS server for `POST /v1/compute-samples` and `GET /healthz`. The default is empty, which disables it. |
+| `--compute-ingest-tls-cert`, `--compute-ingest-tls-key` | Server certificate. The adapter reads it again for each new connection. |
+| `--compute-ingest-tls-ca` | Requires a client certificate that this CA bundle signed, also for `/healthz`. |
+| `--collector-callers`, `--collector-token-audience` | Comma-separated `<namespace>/<serviceaccount>` list of collectors, and the audience of their tokens. The `--kube-*` flags of the service callers apply. |
+| `--collector-auth-token` (`MESH_COLLECTOR_AUTH_TOKEN`) | Static bearer token for a deployment without Kubernetes. |
+
+Prefer `--collector-callers` on Kubernetes. Each token must name its node (`authentication.kubernetes.io/node-name`). Kubernetes 1.30 and later add this claim to projected pod tokens by default. The ingest answers `401` to a token without this claim and rejects each sample of another node. A static token or a client certificate does not bind a collector to its node. `--allow-insecure-local` permits a listener without TLS or authentication on a loopback address only.
+
+One request holds at most 256 samples and 1 MiB. With `--metrics-listen`, the adapter counts the samples in `mesh_substrate_compute_samples_total`:
+
+| `result` | Meaning |
+| --- | --- |
+| `accepted` | The meter has the usage. |
+| `ambiguous` | The live actor does not prove which activation the leaf belongs to: it does not run, runs in another pod or on another node, is unknown, or the leaf already ended. A few samples at each start or stop of an actor are normal. |
+| `rejected` | The sample is malformed, comes from another node than its token, or has a time more than one minute in the future. |
+| `error` | Substrate or the meter did not answer. The next sample carries the same counters. |
+
+Send all collectors to one adapter replica. The ingest keeps the memory and wall clock totals of each leaf in memory, so two replicas would each see a part.
+
+**Collector.** Mount the cgroup v2 tree of the host read-only. The default `/sys/fs/cgroup` of a container shows only its own cgroup:
+
+```yaml
+containers:
+  - name: collector
+    image: ghcr.io/jomcgi-org/ate-mesh-substrate-adapter:<version>
+    args:
+      - --mode=cgroup-collector
+      - --cgroup-root=/host/cgroup
+      - --ingest-url=https://substrate-adapter.mesh.svc:8443
+      - --ingest-tls-ca=/etc/ingest-ca/ca.crt
+      - --ingest-token-file=/var/run/secrets/mesh-ingest/token
+    env:
+      - { name: NODE_NAME, valueFrom: { fieldRef: { fieldPath: spec.nodeName } } }
+    securityContext: { readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+    volumeMounts:
+      - { name: cgroup, mountPath: /host/cgroup, readOnly: true }
+      - { name: ingest-token, mountPath: /var/run/secrets/mesh-ingest, readOnly: true }
+      - { name: ingest-ca, mountPath: /etc/ingest-ca, readOnly: true }
+volumes:
+  - { name: cgroup, hostPath: { path: /sys/fs/cgroup, type: Directory } }
+  - { name: ingest-token, projected: { sources: [{ serviceAccountToken: { audience: mesh-compute-ingest, path: token } }] } }
+  - { name: ingest-ca, configMap: { name: mesh-ingest-ca } }
+```
+
+| Flag (environment variable) | Purpose |
+| --- | --- |
+| `--cgroup-root` | Cgroup v2 tree of the host. The default is `/sys/fs/cgroup`. The kubelet must use the systemd cgroup driver (`kubepods.slice`). |
+| `--collect-interval` | Time between two scans. The default is `15s`. Keep it below `60s`, because one sample adds at most 60 seconds of memory and wall clock time. |
+| `--node-name` (`NODE_NAME`) | Name of the node. It must equal the node of the collector token. |
+| `--ingest-url` | HTTPS URL of the ingest. Without a path, the collector uses `/v1/compute-samples`. |
+| `--ingest-tls-ca` | CA bundle of the ingest, read again for each new connection. |
+| `--ingest-token-file` | Projected ServiceAccount token, read on each push. |
+| `--ingest-auth-token` (`MESH_COLLECTOR_AUTH_TOKEN`) | Static bearer token, as an alternative to the file. |
+| `--ingest-tls-cert`, `--ingest-tls-key` | Client certificate for an ingest with `--compute-ingest-tls-ca`. |
+
+When a leaf has no `memory.current` or `memory.stat`, the collector logs one warning and sends only its CPU time.
+
+The collector needs no Kubernetes permissions. While the ingest is down, it keeps at most 4096 samples and drops the oldest.
 
 ### Meter adapter
 

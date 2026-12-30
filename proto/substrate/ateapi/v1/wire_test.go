@@ -21,14 +21,17 @@ func TestWireSamples(t *testing.T) {
 				Metadata:      &ateapi.ResourceMetadata{Atespace: "s", Name: "n", Uid: "u", Version: 7},
 				ActorTemplate: ref,
 				Status: &ateapi.ActorStatus{
-					State:                  ateapi.ActorState_ACTOR_STATE_SUSPENDED,
-					WorkerAssignment:       &ateapi.WorkerAssignment{WorkerPodUid: "p", WorkerEpoch: 3, ActorActivationUid: "a"},
+					State: ateapi.ActorState_ACTOR_STATE_SUSPENDED,
+					WorkerAssignment: &ateapi.WorkerAssignment{
+						WorkerPool: "w", WorkerPodUid: "p", NodeName: "n", WorkerEpoch: 3, ActorActivationUid: "a",
+					},
+					AssignedNode:           "d",
 					LastAssignedGeneration: 5,
 				},
 			},
 			"0a0b" + "0a0173" + "12016e" + "1a0175" + "2007" +
 				"1206" + "0a0173" + "12016e" +
-				"2a0e" + "0804" + "1208" + "220170" + "4003" + "5a0161" + "3805",
+				"2a17" + "0804" + "120e" + "120177" + "220170" + "3a016e" + "4003" + "5a0161" + "2a0164" + "3805",
 		},
 		"SuspendActorRequest": {
 			&ateapi.SuspendActorRequest{Actor: ref, Options: &ateapi.SuspendOptions{

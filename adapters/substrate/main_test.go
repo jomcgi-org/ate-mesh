@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -364,11 +365,127 @@ func TestParseLiveOptions(t *testing.T) {
 		"--zone-map=[]", `--zone-map={"dev":"coder"} {}`, `--template-map={"coder":{"namespace":"dev"}}`, `--egress-policy-map={"coder":{}}`,
 		"--service-callers=", "--jwt-allowed-algs=,", "--ate-api-token-env=UNSET", "--meter-endpoint=meter:443", "--resume-retry-timeout=1",
 		"--pool-map=", `--pool-map={} {}`, `--pool-map={"dev":{"namespace":"apps","pool":"web","spare":1}}`,
-		"--wake-demand-metric=", "--wake-demand-metric=wake-demand", "--wake-demand-ttl=5", "--wake-demand-ttl=0s", "--wake-demand-ttl=-1s",
+		"--wake-demand-metric=", "--wake-demand-metric=wake-demand", "--wake-demand-metric=mesh_substrate_compute_samples_total", "--wake-demand-ttl=5", "--wake-demand-ttl=0s", "--wake-demand-ttl=-1s",
 		"--wake-handoff-grace=0s", "--wake-handoff-grace=-1s",
 	} {
 		if _, err := parse(nil, append(slices.Clone(liveArgs), arg)...); err == nil {
 			t.Errorf("accepted %s", arg)
+		}
+	}
+}
+
+func TestParseMeterOptions(t *testing.T) {
+	env := map[string]string{"MESH_METER_AUTH_TOKEN": "env"}
+	live := func(args ...string) []string {
+		return append(append(slices.Clone(liveArgs), "--meter-endpoint=meter:443"), args...)
+	}
+	o, err := parse(env, live("--meter-tls-cert=c", "--meter-tls-key=k", "--meter-tls-ca=ca", "--meter-tls-server-name=meter")...)
+	if want := (meterOptions{endpoint: "meter:443", caFile: "ca", serverName: "meter", certFile: "c", keyFile: "k", token: "env"}); err != nil || o.meter != want {
+		t.Fatalf("got %+v, %v", o, err)
+	}
+	// The file replaces the variable, whatever that holds.
+	for _, value := range []string{"", "env", "two tokens"} {
+		o, err := parse(map[string]string{"MESH_METER_AUTH_TOKEN": value}, live("--meter-auth-token-file=token")...)
+		if err != nil || o.meter.tokenFile != "token" || o.meter.token != "" {
+			t.Fatalf("variable %q: %+v, %v", value, o, err)
+		}
+	}
+	for _, arg := range []string{"--meter-tls-cert=c", "--meter-tls-key=k"} {
+		if _, err := parse(env, live(arg)...); err == nil {
+			t.Errorf("accepted %s alone", arg)
+		}
+	}
+}
+
+func TestParseIngestOptions(t *testing.T) {
+	env := map[string]string{"MESH_METER_AUTH_TOKEN": "meter"}
+	envToken := map[string]string{"MESH_METER_AUTH_TOKEN": "meter", "MESH_COLLECTOR_AUTH_TOKEN": "collector"}
+	const listen, meter, token = "--compute-ingest-listen=0.0.0.0:8443", "--meter-endpoint=meter:443", "--collector-auth-token=t"
+	tlsArgs := []string{"--compute-ingest-tls-cert=c", "--compute-ingest-tls-key=k"}
+	callers := []string{"--collector-callers=mon/collector, mon/other", "--collector-token-audience=mesh"}
+	join := func(lists ...[]string) []string { return slices.Concat(append([][]string{liveArgs}, lists...)...) }
+	for name, tc := range map[string]struct {
+		env  map[string]string
+		args []string
+		ok   bool
+	}{
+		"TokenReview":           {env, join(tlsArgs, callers, []string{listen, meter}), true},
+		"static token":          {env, join(tlsArgs, []string{listen, meter, token}), true},
+		"token from env":        {envToken, join(tlsArgs, []string{listen, meter}), true},
+		"client certificates":   {env, join(tlsArgs, []string{listen, meter, "--compute-ingest-tls-ca=ca"}), true},
+		"local":                 {env, join([]string{listen, meter, "--allow-insecure-local"}), true},
+		"env token alone":       {envToken, liveArgs, true},
+		"no meter":              {env, join(tlsArgs, []string{listen, token}), false},
+		"no live backend":       {env, slices.Concat(tlsArgs, []string{listen, token}), false},
+		"fixture":               {env, slices.Concat(tlsArgs, []string{"--fixture=f", listen, token}), false},
+		"no TLS":                {env, join([]string{listen, meter, token}), false},
+		"no authentication":     {env, join(tlsArgs, []string{listen, meter}), false},
+		"half of TLS":           {env, join(tlsArgs[:1], []string{listen, meter, token}), false},
+		"CA without TLS":        {env, join([]string{listen, meter, "--compute-ingest-tls-ca=ca", "--allow-insecure-local"}), false},
+		"callers, no audience":  {env, join(tlsArgs, callers[:1], []string{listen, meter}), false},
+		"audience, no callers":  {env, join(tlsArgs, callers[1:], []string{listen, meter}), false},
+		"caller, no namespace":  {env, join(tlsArgs, callers[1:], []string{listen, meter, "--collector-callers=collector"}), false},
+		"invalid token":         {env, join(tlsArgs, []string{listen, meter, "--collector-auth-token=a b"}), false},
+		"no listener":           {env, join([]string{meter, token}), false},
+		"flag of the collector": {env, join([]string{"--ingest-url=https://ingest"}), false},
+		"unknown mode":          {env, join([]string{"--mode=other"}), false},
+		"adapter mode":          {env, join([]string{"--mode=adapter"}), true},
+	} {
+		if _, err := parse(tc.env, tc.args...); (err == nil) != tc.ok {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	o, err := parse(envToken, join(tlsArgs, callers, []string{listen, meter})...)
+	if err != nil || len(o.ingest.callers) != 2 || o.ingest.audience != "mesh" || o.ingest.token != "collector" {
+		t.Fatalf("got %+v, %v", o, err)
+	}
+	if o, err = parse(nil, "--mode=adapter"); err != nil || o.live {
+		t.Fatalf("the default mode selected a live backend: %v", err)
+	}
+}
+
+func TestParseCollectorOptions(t *testing.T) {
+	// The variables of a live adapter must not matter.
+	env := map[string]string{"NODE_NAME": "n1", "ATE_API_ADDR": "api:443"}
+	envToken := map[string]string{"NODE_NAME": "n1", "MESH_COLLECTOR_AUTH_TOKEN": "t"}
+	const mode, link, file = "--mode=cgroup-collector", "--ingest-url=https://ingest:8443", "--ingest-token-file=token"
+	o, err := parse(env, mode, link, file)
+	want := collectorOptions{
+		cgroupRoot: "/sys/fs/cgroup", nodeName: "n1", interval: 15 * time.Second,
+		ingestURL: "https://ingest:8443/v1/compute-samples", tokenFile: "token",
+	}
+	if err != nil || o.live || o.collector != want {
+		t.Fatalf("got %+v, %v", o, err)
+	}
+	for name, tc := range map[string]struct {
+		env  map[string]string
+		args []string
+		ok   bool
+	}{
+		"token from env":        {envToken, []string{link}, true},
+		"static token":          {env, []string{link, "--ingest-auth-token=t"}, true},
+		"client certificate":    {env, []string{link, "--ingest-tls-cert=c", "--ingest-tls-key=k"}, true},
+		"local":                 {env, []string{"--ingest-url=http://127.0.0.1:1", "--allow-insecure-local"}, true},
+		"own path":              {env, []string{link + "/base/v1/compute-samples", file}, true},
+		"node flag":             {nil, []string{link, file, "--node-name=n2"}, true},
+		"no node":               {nil, []string{link, file}, false},
+		"invalid node":          {nil, []string{link, file, "--node-name=a/b"}, false},
+		"no URL":                {env, []string{file}, false},
+		"plaintext":             {env, []string{"--ingest-url=http://127.0.0.1:1", file}, false},
+		"remote plaintext":      {env, []string{"--ingest-url=http://ingest:1", file, "--allow-insecure-local"}, false},
+		"URL with a password":   {env, []string{"--ingest-url=https://u:p@ingest", file}, false},
+		"other scheme":          {env, []string{"--ingest-url=unix://ingest", file, "--allow-insecure-local"}, false},
+		"no token":              {env, []string{link}, false},
+		"two tokens":            {env, []string{link, file, "--ingest-auth-token=t"}, false},
+		"invalid token":         {env, []string{link, "--ingest-auth-token=a b"}, false},
+		"half of a certificate": {env, []string{link, file, "--ingest-tls-cert=c"}, false},
+		"zero interval":         {env, []string{link, file, "--collect-interval=0s"}, false},
+		"negative interval":     {env, []string{link, file, "--collect-interval=-1s"}, false},
+		"no root":               {env, []string{link, file, "--cgroup-root="}, false},
+		"flag of the adapter":   {env, []string{link, file, "--tenant-id=team"}, false},
+	} {
+		if _, err := parse(tc.env, append([]string{mode}, tc.args...)...); (err == nil) != tc.ok {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
 }
@@ -616,6 +733,222 @@ func TestRunServesMetrics(t *testing.T) {
 	// The subtest cleanup stopped the adapter without an error.
 	if _, err := net.Dial("tcp", addr); err == nil {
 		t.Fatal("the metrics listener outlived the adapter")
+	}
+}
+
+// freeAddrs returns two loopback addresses for listeners that flags must name.
+// Both are open at the same time, so they always differ.
+func freeAddrs(t *testing.T) (string, string) {
+	t.Helper()
+	a, b := listenOn(t, "127.0.0.1:0"), listenOn(t, "127.0.0.1:0")
+	defer a.Close()
+	defer b.Close()
+	return a.Addr().String(), b.Addr().String()
+}
+
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timeout: %s", what)
+		}
+	}
+}
+
+// TestCollectorToMeter joins the real parts: the cgroup walk, the push with a
+// projected token, TokenReview, the ATE lookup and MeterService.EmitUsage.
+func TestCollectorToMeter(t *testing.T) {
+	dir := t.TempDir()
+	path := func(name string) string { return filepath.Join(dir, name) }
+	ca, caKey, caPEM, _ := makeTestCert(t, 1, true, nil, nil, 0)
+	_, _, serverPEM, serverKeyPEM := makeTestCert(t, 2, false, ca, caKey, x509.ExtKeyUsageServerAuth)
+	idp := newTestIssuer(t, httptest.NewTLSServer, newTestSigner(t, "ES256", "k"))
+	kube := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var review struct {
+			Spec struct{ Audiences []string }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&review); err != nil || !slices.Equal(review.Spec.Audiences, []string{"mesh-ingest"}) {
+			t.Errorf("review %+v, %v", review, err)
+		}
+		io.WriteString(w, `{"status":{"authenticated":true,"audiences":["mesh-ingest"],"user":{"username":"system:serviceaccount:mon:collector",
+			"extra":{"authentication.kubernetes.io/pod-name":["collector-1"],"authentication.kubernetes.io/node-name":["n1"]}}}}`)
+	}))
+	defer kube.Close()
+	encode := func(cert *x509.Certificate) []byte {
+		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
+	}
+	writeFiles(t, map[string][]byte{
+		path("ca"): caPEM, path("crt"): serverPEM, path("key"): serverKeyPEM, path("idp-ca"): encode(idp.Certificate()),
+		path("kube-ca"): encode(kube.Certificate()), path("kube-token"): []byte("kube"), path("ate-token"): []byte("ate"),
+		path("meter-token"): []byte("meter"), path("collector-token"): []byte(serviceToken(time.Now().Add(time.Hour))),
+	})
+
+	ate, err := newRPCServer(nil, path("crt"), path("key"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newFakeControl(running)
+	f.actors["worker"].Status.WorkerAssignment = &ateapi.WorkerAssignment{WorkerPool: "kvm", NodeName: "n1", WorkerPodUid: podA, ActorActivationUid: "act-1"}
+	ateapi.RegisterControlServer(ate, f)
+	wantToken, err := callerAuth(nil, "meter", true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meterServer, err := newRPCServer(wantToken, path("crt"), path("key"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	meter := &usageMeter{}
+	meshv1.RegisterMeterServiceServer(meterServer, meter)
+
+	ingestAddr, metricsAddr := freeAddrs(t)
+	o, err := parse(map[string]string{"MESH_ADAPTER_AUTH_TOKEN": "secret"},
+		"--ate-api-addr="+serveGRPC(t, ate), "--ate-api-ca-file="+path("ca"), "--ate-api-token-file="+path("ate-token"),
+		"--tenant-id=team", `--zone-map={"dev":"coder"}`, "--router-base-url=https://router.example",
+		"--jwt-issuer="+idp.URL, "--jwt-audience="+testAudience, "--jwt-ca-file="+path("idp-ca"),
+		"--meter-endpoint="+serveGRPC(t, meterServer), "--meter-tls-ca="+path("ca"), "--meter-auth-token-file="+path("meter-token"),
+		"--metrics-listen="+metricsAddr, "--compute-ingest-listen="+ingestAddr,
+		"--compute-ingest-tls-cert="+path("crt"), "--compute-ingest-tls-key="+path("key"),
+		"--collector-callers=mon/collector", "--collector-token-audience=mesh-ingest",
+		"--kube-tokenreview-url="+kube.URL, "--kube-ca="+path("kube-ca"), "--kube-bearer-file="+path("kube-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	startAdapter(t, o, strings.NewReader(""))
+
+	cgroups := newFakeCgroups(t)
+	leaf := cgroups.write(podA, "u1", leafFiles{usageUsec: 5_000_000, current: 64 * mib, peak: "67108865"})
+	collect := func(node string) {
+		o, err := parse(nil, "--mode=cgroup-collector", "--cgroup-root="+cgroups.root, "--collect-interval=20ms", "--node-name="+node,
+			"--ingest-url=https://"+ingestAddr, "--ingest-tls-ca="+path("ca"), "--ingest-token-file="+path("collector-token"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() { done <- run(ctx, o, nil, io.Discard) }()
+		t.Cleanup(func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("collector: %v", err)
+			}
+		})
+	}
+	collect("n1")
+	last := &meshv1.UsageEvent{}
+	next := func() *meshv1.UsageEvent {
+		if events := meter.take(); len(events) > 0 {
+			last = events[len(events)-1]
+		}
+		return last
+	}
+	eventually(t, "the memory of the first activation", func() bool { return next().GetInfra().GetMemoryMibSec() >= 4 })
+	u := last.GetInfra()
+	if last.ActorUid != "u1" || last.ActivationId != "act-1" || last.SessionId != "" || u.CpuMs != 5000 || u.PoolClass != "kvm" || u.GetMemoryPeakMib() != 65 {
+		t.Fatalf("event %v", last)
+	}
+
+	// The actor resumes in the same pod, with a new leaf.
+	f.mu.Lock()
+	f.actors["worker"].Metadata.Version++
+	f.actors["worker"].Status.WorkerAssignment.ActorActivationUid = "act-2"
+	f.mu.Unlock()
+	cgroups.remove(leaf)
+	cgroups.write(podA, "u1", leafFiles{usageUsec: 1_000_000, current: mib})
+	eventually(t, "the second activation", func() bool { return next().ActivationId == "act-2" })
+	if u := last.GetInfra(); u.CpuMs != 1000 || u.MemoryPeakMib != nil {
+		t.Fatalf("event %v", last)
+	}
+
+	// The token of node n1 cannot report another node.
+	metric := func(line string) bool {
+		res, err := http.Get("http://" + metricsAddr + "/metrics")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		body, err := io.ReadAll(res.Body)
+		return err == nil && strings.Contains(string(body), line)
+	}
+	if !metric(`mesh_substrate_compute_samples_total{result="rejected"} 0`) {
+		t.Fatal("a valid sample was rejected")
+	}
+	collect("n2")
+	eventually(t, "rejected samples", func() bool { return !metric(`mesh_substrate_compute_samples_total{result="rejected"} 0`) })
+}
+
+func TestStartComputeIngestFailsClosed(t *testing.T) {
+	b, _ := setup(t, running)
+	dir := t.TempDir()
+	for name, o := range map[string]*options{
+		"no authentication":  {ingest: ingestOptions{listen: "127.0.0.1:0"}},
+		"wildcard":           {dev: true, ingest: ingestOptions{listen: "0.0.0.0:0", token: "t"}},
+		"missing TLS files":  {ingest: ingestOptions{listen: "127.0.0.1:0", token: "t", tlsCert: dir, tlsKey: dir}},
+		"no TokenReview URL": {dev: true, ingest: ingestOptions{listen: "127.0.0.1:0", callers: map[string]string{"a/b": ""}, audience: "a"}},
+		"invalid address":    {dev: true, ingest: ingestOptions{listen: "127.0.0.1:-1"}},
+	} {
+		if _, stop, err := startComputeIngest(t.Context(), o, b); err == nil {
+			stop()
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	ingest, stop, err := startComputeIngest(t.Context(), &options{dev: true, ingest: ingestOptions{listen: "127.0.0.1:0"}}, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	if _, err := net.Dial("tcp", ingest.addr.String()); err == nil {
+		t.Fatal("the listener outlived stop")
+	}
+}
+
+// The ingest accepts only a collector with a certificate, and follows a rotation
+// of its files.
+func TestComputeIngestClientCertificates(t *testing.T) {
+	dir := t.TempDir()
+	path := func(name string) string { return filepath.Join(dir, name) }
+	ca, caKey, caPEM, _ := makeTestCert(t, 1, true, nil, nil, 0)
+	_, _, clientPEM, clientKeyPEM := makeTestCert(t, 2, false, ca, caKey, x509.ExtKeyUsageClientAuth)
+	rotate := func(serial int64) {
+		_, _, certPEM, keyPEM := makeTestCert(t, serial, false, ca, caKey, x509.ExtKeyUsageServerAuth)
+		writeFiles(t, map[string][]byte{path("crt"): certPEM, path("key"): keyPEM})
+	}
+	rotate(10)
+	writeFiles(t, map[string][]byte{path("ca"): caPEM, path("c.crt"): clientPEM, path("c.key"): clientKeyPEM})
+	x := newIngestTest(t)
+	b, _ := setup(t, running)
+	b.meter = x.meter
+	ingest, stop, err := startComputeIngest(t.Context(), &options{ingest: ingestOptions{
+		listen: "127.0.0.1:0", tlsCert: path("crt"), tlsKey: path("key"), tlsCA: path("ca"),
+	}}, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	push := func(o collectorOptions) error {
+		o.ingestURL, o.tlsCA = "https://"+ingest.addr.String()+computeSamplesPath, path("ca")
+		c, err := newCgroupCollector(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.client.CloseIdleConnections()
+		_, err = c.push(t.Context(), []RawComputeSample{{}})
+		return err
+	}
+	if err := push(collectorOptions{tlsCert: path("c.crt"), tlsKey: path("c.key")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := push(collectorOptions{token: "t"}); err == nil {
+		t.Fatal("accepted a collector without a certificate")
+	}
+	rotate(20)
+	conn, err := tls.Dial("tcp", ingest.addr.String(), &tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if got := conn.ConnectionState().PeerCertificates[0].SerialNumber.Int64(); got != 20 {
+		t.Fatalf("got server certificate %d after the rotation", got)
 	}
 }
 

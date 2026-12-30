@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -84,6 +85,7 @@ type ateBackend struct {
 	verifier        tokenVerifier
 	serviceVerifier serviceCallerVerifier // nil without service callers
 	demand          *wakeDemand
+	meter           *computeMeter // nil without a meter endpoint
 	flights         singleflight.Group
 	now             func() time.Time
 
@@ -117,7 +119,10 @@ type ateActor struct {
 	state                       ateapi.ActorState
 	activationUID, workerPodUID string
 	workerEpoch                 int64
-	lastAssignedGeneration      int32
+	// workerPool and nodeName place the worker. nodeName can also be the node of
+	// a local snapshot when the actor does not run.
+	workerPool, nodeName   string
+	lastAssignedGeneration int32
 	// suspendedFrom holds the running activation that transitioned directly
 	// into this suspension (from suspendedFromGen), so a wake holding the
 	// pre-suspend binding works without letting an older wake resume a later
@@ -251,8 +256,8 @@ func newATEBackend(cfg ateConfig, control ateapi.ControlClient, verifier tokenVe
 	if cfg.WakeDemandMetric == "" {
 		cfg.WakeDemandMetric = defaultWakeDemandMetric
 	}
-	if !metricName.MatchString(cfg.WakeDemandMetric) {
-		return nil, fmt.Errorf("invalid wake demand metric name %q", cfg.WakeDemandMetric)
+	if err := validateDemandMetric(cfg.WakeDemandMetric); err != nil {
+		return nil, fmt.Errorf("invalid wake demand metric: %w", err)
 	}
 	for _, d := range []struct {
 		name     string
@@ -341,6 +346,8 @@ func (b *ateBackend) remember(live *ateapi.Actor, ref *ateapi.ObjectRef, uid str
 		activationUID:          assignment.GetActorActivationUid(),
 		workerPodUID:           assignment.GetWorkerPodUid(),
 		workerEpoch:            assignment.GetWorkerEpoch(),
+		workerPool:             assignment.GetWorkerPool(),
+		nodeName:               cmp.Or(assignment.GetNodeName(), live.GetStatus().GetAssignedNode()),
 		lastAssignedGeneration: live.GetStatus().GetLastAssignedGeneration(),
 	}
 	b.mu.Lock()
