@@ -1,0 +1,19 @@
+# Elixir
+_build/
+deps/
+erl_crash.dump
+/control/mesh
+
+# Rust
+/envoy-module/target/
+
+# Generated from proto/mesh/v1/*.proto
+/proto/mesh/v1/*.pb.go
+
+# Python
+__pycache__/
+.pytest_cache/
+
+# Packages and editors
+*.tgz
+.DS_Store

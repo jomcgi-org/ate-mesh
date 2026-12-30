@@ -1,0 +1,312 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+env:
+  PROTOC_GEN_GO_VERSION: v1.36.12
+  PROTOC_GEN_GO_GRPC_VERSION: v1.6.2
+  # Keep equal to ENVOY_VERSION in envoy-module/Dockerfile.
+  ENVOY_VERSION: 1.40.2
+  ENVOY_BIN_SHA256: 1d64506e25c1844f146162ddb2ece7010fa4e784faddb40a079021491f1f03cc
+  POSTGRES_BIN_DIR: /usr/lib/postgresql/16/bin
+
+jobs:
+  go:
+    name: Go adapters, protos & benchmarks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install protoc, its Go plugins and PostgreSQL 16
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler postgresql-16
+          go install "google.golang.org/protobuf/cmd/protoc-gen-go@${PROTOC_GEN_GO_VERSION}"
+          go install "google.golang.org/grpc/cmd/protoc-gen-go-grpc@${PROTOC_GEN_GO_GRPC_VERSION}"
+
+      - name: Generate the Go protos and check the wire samples
+        run: |
+          set -euo pipefail
+          protoc -I proto --go_out=paths=source_relative:proto \
+            --go-grpc_out=paths=source_relative:proto proto/mesh/v1/*.proto
+          proto/mesh/v1/wire_test.sh
+
+      - name: Check go.mod, format and vet
+        run: |
+          set -euo pipefail
+          go mod tidy -diff
+          test -z "$(gofmt -l . | tee /dev/stderr)"
+          go vet ./...
+
+      - name: Test adapters and protos with the race detector
+        run: go test -race -count=1 ./adapters/... ./proto/...
+
+      - name: Test the benchmark driver
+        run: go test -count=1 -skip TestLoopbackLatency ./benchmarks/...
+
+  helm:
+    name: Helm lint, renders & digest stamping
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+
+      - name: Lint chart
+        run: helm lint charts/ate-mesh
+
+      - name: Check renders
+        run: YQ_BIN="$(command -v yq)" charts/ate-mesh/chart_test.sh
+
+      - name: Check the digest stamping of the release workflow
+        run: |
+          set -euo pipefail
+          cp -r charts/ate-mesh "${RUNNER_TEMP}/chart"
+          scripts/stamp-chart.sh "${RUNNER_TEMP}/chart" \
+            ghcr.io/example/ate-mesh "sha256:$(printf '%064d' 1)" \
+            ghcr.io/example/ate-mesh-envoy "sha256:$(printf '%064d' 2)"
+          helm package "${RUNNER_TEMP}/chart" --version 0.0.0-ci -d "${RUNNER_TEMP}"
+
+  observability:
+    name: Alerts, dashboard & benchmark recorder
+    runs-on: ubuntu-24.04
+    env:
+      PROMETHEUS_VERSION: 3.15.1
+      PROMETHEUS_SHA256: 6a726885328ad9efebbf36e876ce2fb6225468a71fd1e7ce3ba666d5f4d97a84
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run the Python tests with promtool
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/prometheus.tar.gz"
+          name="prometheus-${PROMETHEUS_VERSION}.linux-amd64"
+          curl -fsSL -o "${archive}" \
+            "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/${name}.tar.gz"
+          echo "${PROMETHEUS_SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "${archive}" -C "${RUNNER_TEMP}" --strip-components=1 "${name}/promtool"
+          python3 -m venv "${RUNNER_TEMP}/venv"
+          "${RUNNER_TEMP}/venv/bin/pip" install --quiet pytest pyyaml
+          PROMTOOL="${RUNNER_TEMP}/promtool" "${RUNNER_TEMP}/venv/bin/python" -m pytest \
+            observability/observability_test.py benchmarks/record_test.py
+
+  envoy-module:
+    name: Envoy module build, Rust tests & Envoy tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Check that the Envoy versions agree
+        run: |
+          set -euo pipefail
+          grep -qxF "ARG ENVOY_VERSION=${ENVOY_VERSION}" envoy-module/Dockerfile
+          grep -qF "distroless-v${ENVOY_VERSION}@" charts/ate-mesh/values.yaml
+
+      - name: Build the Envoy image with libmesh_envoy.so
+        run: |
+          set -euo pipefail
+          docker build -t ate-mesh-envoy:ci envoy-module
+          mkdir -p "${RUNNER_TEMP}/module"
+          id="$(docker create ate-mesh-envoy:ci)"
+          docker cp "${id}:/usr/lib/envoy/libmesh_envoy.so" "${RUNNER_TEMP}/module/"
+          docker rm "${id}"
+
+      - name: Run the Rust and loom tests
+        run: |
+          set -euo pipefail
+          rust="$(sed -n 's/^FROM rust:\([0-9.]*\)-.*/\1/p' envoy-module/Dockerfile)"
+          rustup toolchain install "${rust}" --profile minimal
+          RUSTUP_TOOLCHAIN="${rust}" envoy-module/cargo_test.sh
+
+      - name: Download Envoy
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "${RUNNER_TEMP}/envoy" \
+            "https://github.com/envoyproxy/envoy/releases/download/v${ENVOY_VERSION}/envoy-${ENVOY_VERSION}-linux-x86_64"
+          echo "${ENVOY_BIN_SHA256}  ${RUNNER_TEMP}/envoy" | sha256sum -c -
+          chmod +x "${RUNNER_TEMP}/envoy"
+
+      - name: Test the module in Envoy
+        run: |
+          ENVOY_BINARY="${RUNNER_TEMP}/envoy" \
+            MESH_MODULE="${RUNNER_TEMP}/module/libmesh_envoy.so" \
+            go test -count=1 ./envoy-module
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: libmesh-envoy
+          path: ${{ runner.temp }}/module/libmesh_envoy.so
+          if-no-files-found: error
+          retention-days: 1
+
+  elixir:
+    name: Elixir control plane, end to end
+    needs: envoy-module
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      MIX_ENV: test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      # The versions of the image elixir:1.18.4-otp-27 in the Dockerfile.
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          otp-version: "27.3.4.19"
+          elixir-version: "1.18.4"
+          version-type: strict
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: libmesh-envoy
+          path: ${{ runner.temp }}/module
+
+      - name: Install protoc, its Go plugins, PostgreSQL 16 and Envoy
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler postgresql-16
+          go install "google.golang.org/protobuf/cmd/protoc-gen-go@${PROTOC_GEN_GO_VERSION}"
+          go install "google.golang.org/grpc/cmd/protoc-gen-go-grpc@${PROTOC_GEN_GO_GRPC_VERSION}"
+          curl -fsSL -o "${RUNNER_TEMP}/envoy" \
+            "https://github.com/envoyproxy/envoy/releases/download/v${ENVOY_VERSION}/envoy-${ENVOY_VERSION}-linux-x86_64"
+          echo "${ENVOY_BIN_SHA256}  ${RUNNER_TEMP}/envoy" | sha256sum -c -
+          chmod +x "${RUNNER_TEMP}/envoy"
+
+      - name: Build the adapters
+        run: |
+          set -euo pipefail
+          protoc -I proto --go_out=paths=source_relative:proto \
+            --go-grpc_out=paths=source_relative:proto proto/mesh/v1/*.proto
+          for name in substrate kubernetes meter; do
+            CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/adapters/${name}-adapter" "./adapters/${name}"
+          done
+
+      - name: Compile
+        working-directory: control
+        run: |
+          set -euo pipefail
+          mix deps.get --check-locked
+          mix deps.compile
+          mix compile
+
+      - name: Test
+        working-directory: control
+        run: |
+          export ENVOY_BIN="${RUNNER_TEMP}/envoy"
+          export ENVOY_MODULE_DIR="${RUNNER_TEMP}/module"
+          export SUBSTRATE_ADAPTER_BIN="${RUNNER_TEMP}/adapters/substrate-adapter"
+          export KUBERNETES_ADAPTER_BIN="${RUNNER_TEMP}/adapters/kubernetes-adapter"
+          export METER_ADAPTER_BIN="${RUNNER_TEMP}/adapters/meter-adapter"
+          set -o pipefail
+          mix test 2>&1 | tee "${RUNNER_TEMP}/mix.log"
+          # A missing tool skips its tests, so a skip here is a fault of this job.
+          if grep -aE '^[0-9]+ tests, .*skipped' "${RUNNER_TEMP}/mix.log"; then
+            echo "Some tests were skipped." >&2
+            exit 1
+          fi
+
+  docker-smoke:
+    name: Container images & Compose quickstart
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the control plane image
+        run: docker build -t ate-mesh:ci .
+
+      - name: Run eval as the init containers of the chart do
+        run: |
+          set -euo pipefail
+          docker run --rm --read-only --tmpfs /tmp --cap-drop ALL \
+            --entrypoint /opt/session_mesh/bin/session_mesh ate-mesh:ci \
+            eval 'IO.write(Mesh.Ingress.EnvoyBootstrap.yaml(port: 8080))' >/tmp/envoy.yaml
+          grep -q static_resources /tmp/envoy.yaml
+
+      - name: Start the control plane and check /healthz
+        run: |
+          set -euo pipefail
+          docker run -d --name mesh --read-only --tmpfs /tmp --cap-drop ALL \
+            -p 127.0.0.1:14000:4000 ate-mesh:ci
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:14000/healthz; then
+              test "$(docker exec mesh id -u)" = 65532
+              docker stop --timeout 30 mesh
+              test "$(docker inspect -f '{{.State.ExitCode}}' mesh)" = 0
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs mesh
+          exit 1
+
+      - name: Build the adapter images
+        run: |
+          set -euo pipefail
+          for target in substrate kubernetes meter; do
+            docker build -f examples/Dockerfile --target "${target}" -t "ate-mesh-${target}-adapter:ci" .
+          done
+          docker build -f examples/Dockerfile --target kubernetes --platform linux/arm64 .
+
+      - name: Run the coordination quickstart
+        run: |
+          set -euo pipefail
+          compose=(docker compose -f examples/docker-compose.coordination.yml)
+          trap '"${compose[@]}" logs --tail 50; "${compose[@]}" down -v' EXIT
+          "${compose[@]}" up --build -d --wait
+          curl -fsS http://127.0.0.1:4000/healthz
+          curl -fsS http://127.0.0.1:4000/mcp \
+            -H 'x-mesh-authorization: Bearer dev-coder' -H 'content-type: application/json' \
+            -H 'accept: application/json, text/event-stream' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | grep -q mesh_inbox
+
+      - name: Run the full quickstart
+        run: |
+          set -euo pipefail
+          MESH_DEV_PG_PASS="$(openssl rand -hex 32)"
+          MESH_DEV_METER_TOKEN="$(openssl rand -hex 32)"
+          export MESH_DEV_PG_PASS MESH_DEV_METER_TOKEN
+          compose=(docker compose -f examples/docker-compose.yml)
+          trap '"${compose[@]}" logs --tail 50; "${compose[@]}" down -v' EXIT
+          "${compose[@]}" up --build -d --wait
+          "${compose[@]}" exec -T session-mesh ./mesh dev coordination
+          "${compose[@]}" exec -T session-mesh ./mesh dev ingress
+          curl -fsS --retry 10 --retry-all-errors --retry-delay 1 \
+            -H 'x-mesh-authorization: Bearer dev-coder' \
+            --resolve dev-00000000000000000000000000000001.apps.localhost:8080:127.0.0.1 \
+            http://dev-00000000000000000000000000000001.apps.localhost:8080/

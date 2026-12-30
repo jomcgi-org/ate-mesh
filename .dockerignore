@@ -1,0 +1,8 @@
+.git
+.github
+**/_build
+**/deps
+**/target
+**/*.pb.go
+benchmarks/results
+control/mesh

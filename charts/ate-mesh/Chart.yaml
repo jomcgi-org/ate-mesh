@@ -1,0 +1,9 @@
+apiVersion: v2
+name: ate-mesh
+description: Access control, agent coordination and spend enforcement for live AI agent sandboxes
+type: application
+home: https://github.com/jomcgi-org/ate-mesh
+sources:
+  - https://github.com/jomcgi-org/ate-mesh
+version: 0.1.0
+appVersion: "0.1.0"

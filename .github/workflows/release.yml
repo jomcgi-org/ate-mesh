@@ -1,0 +1,307 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
+
+permissions:
+  contents: read
+
+jobs:
+  meta:
+    name: Validate the release tag
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      org: ${{ steps.meta.outputs.org }}
+    steps:
+      - name: Validate semver release tag
+        id: meta
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid semver release tag: ${tag}" >&2
+            exit 1
+          fi
+          {
+            echo "tag=${tag}"
+            echo "version=${tag#v}"
+            echo "org=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
+          } >> "${GITHUB_OUTPUT}"
+
+  images:
+    name: Build, sign, attest & verify ${{ matrix.name }}
+    needs: meta
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The release bundles a native Erlang runtime, so it has one platform.
+          - name: ate-mesh
+            context: .
+            file: Dockerfile
+            platforms: linux/amd64
+          # The module is built and tested against the ABI of Envoy on amd64 only.
+          - name: ate-mesh-envoy
+            context: envoy-module
+            file: envoy-module/Dockerfile
+            platforms: linux/amd64
+          # Go cross-compiles the adapters, so arm64 needs no emulation.
+          - name: ate-mesh-kubernetes-adapter
+            context: .
+            file: examples/Dockerfile
+            target: kubernetes
+            platforms: linux/amd64,linux/arm64
+          - name: ate-mesh-substrate-adapter
+            context: .
+            file: examples/Dockerfile
+            target: substrate
+            platforms: linux/amd64,linux/arm64
+          - name: ate-mesh-meter-adapter
+            context: .
+            file: examples/Dockerfile
+            target: meter
+            platforms: linux/amd64,linux/arm64
+    env:
+      IMAGE: ${{ needs.meta.outputs.org }}/${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          target: ${{ matrix.target }}
+          platforms: ${{ matrix.platforms }}
+          push: true
+          # Provenance is attested below.
+          provenance: false
+          sbom: false
+          # The chart in the repository names the tag without "v".
+          tags: |
+            ${{ env.IMAGE }}:${{ needs.meta.outputs.tag }}
+            ${{ env.IMAGE }}:${{ needs.meta.outputs.version }}
+          labels: |
+            org.opencontainers.image.title=${{ matrix.name }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.meta.outputs.version }}
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Attest SLSA build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Sign image with Sigstore cosign
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      - name: Verify published attestation and signature
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh attestation verify "oci://${IMAGE}@${DIGEST}" --repo "${GITHUB_REPOSITORY}"
+          cosign verify "${IMAGE}@${DIGEST}" \
+            --certificate-identity-regexp "^https://github\.com/${GITHUB_REPOSITORY}/\.github/workflows/release\.yml@refs/tags/" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+
+      - name: Save the digest for the chart
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          NAME: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/digests"
+          echo "${DIGEST}" > "${RUNNER_TEMP}/digests/${NAME}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.name }}
+          path: ${{ runner.temp }}/digests/${{ matrix.name }}
+          if-no-files-found: error
+          retention-days: 7
+
+  chart:
+    name: Package, sign, attest & verify Helm chart
+    needs: [meta, images]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      ORG: ${{ needs.meta.outputs.org }}
+      VERSION: ${{ needs.meta.outputs.version }}
+    outputs:
+      name: ${{ steps.helm.outputs.name }}
+      digest: ${{ steps.helm.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # cosign and the attestation read the credentials of Docker, Helm its own.
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
+
+      - name: Package and push digest-pinned OCI Helm chart
+        id: helm
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          chart="${RUNNER_TEMP}/chart/ate-mesh"
+          mkdir -p "${RUNNER_TEMP}/chart"
+          cp -r charts/ate-mesh "${chart}"
+          scripts/stamp-chart.sh "${chart}" \
+            "${ORG}/ate-mesh" "$(cat "${RUNNER_TEMP}/digests/ate-mesh")" \
+            "${ORG}/ate-mesh-envoy" "$(cat "${RUNNER_TEMP}/digests/ate-mesh-envoy")"
+          helm package "${chart}" --version "${VERSION}" --app-version "${VERSION}" -d "${RUNNER_TEMP}/pkg"
+          echo "${GITHUB_TOKEN}" | helm registry login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          for attempt in 1 2 3; do
+            if helm push "${RUNNER_TEMP}/pkg/ate-mesh-${VERSION}.tgz" "oci://${ORG}/charts" 2>&1 | tee "${RUNNER_TEMP}/push.log"; then
+              break
+            fi
+            if [[ "${attempt}" -eq 3 ]]; then
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+          digest="$(awk '/Digest:/ {print $2}' "${RUNNER_TEMP}/push.log")"
+          [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          {
+            echo "name=${ORG}/charts/ate-mesh"
+            echo "digest=${digest}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Attest SLSA build provenance for OCI Helm chart
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.helm.outputs.name }}
+          subject-digest: ${{ steps.helm.outputs.digest }}
+          push-to-registry: true
+
+      - name: Sign OCI Helm chart with Sigstore cosign
+        env:
+          CHART: ${{ steps.helm.outputs.name }}@${{ steps.helm.outputs.digest }}
+        run: cosign sign --yes "${CHART}"
+
+      - name: Verify published attestation and signature
+        env:
+          CHART: ${{ steps.helm.outputs.name }}@${{ steps.helm.outputs.digest }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh attestation verify "oci://${CHART}" --repo "${GITHUB_REPOSITORY}"
+          cosign verify "${CHART}" \
+            --certificate-identity-regexp "^https://github\.com/${GITHUB_REPOSITORY}/\.github/workflows/release\.yml@refs/tags/" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+
+  github-release:
+    name: Publish GitHub Release
+    needs: [meta, images, chart]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          ORG: ${{ needs.meta.outputs.org }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          CHART_NAME: ${{ needs.chart.outputs.name }}
+          CHART_DIGEST: ${{ needs.chart.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "GitHub Release ${TAG} already exists; skipping creation."
+            exit 0
+          fi
+
+          release_flags=(--verify-tag --generate-notes --title "${TAG}")
+          if [[ "${TAG}" == *-* ]]; then
+            release_flags+=(--prerelease)
+          else
+            release_flags+=(--latest)
+          fi
+
+          notes="${RUNNER_TEMP}/notes.md"
+          {
+            echo '### Published OCI artifacts (signed and attested)'
+            echo
+            echo "- **Helm chart, with both images pinned by digest:** \`oci://${CHART_NAME}:${VERSION}\` (\`${CHART_DIGEST}\`)"
+            for name in ate-mesh ate-mesh-envoy ate-mesh-kubernetes-adapter ate-mesh-substrate-adapter ate-mesh-meter-adapter; do
+              echo "- \`${ORG}/${name}:${TAG}@$(cat "${RUNNER_TEMP}/digests/${name}")\`"
+            done
+            echo
+            echo '### Install'
+            echo
+            echo '```bash'
+            echo "helm upgrade --install mesh oci://${CHART_NAME} --version ${VERSION} --set replicaCount=1"
+            echo '```'
+            echo
+            echo '### Verify SLSA provenance'
+            echo
+            echo '```bash'
+            echo "gh attestation verify oci://${CHART_NAME}@${CHART_DIGEST} --repo ${GH_REPO}"
+            for name in ate-mesh ate-mesh-envoy ate-mesh-kubernetes-adapter ate-mesh-substrate-adapter ate-mesh-meter-adapter; do
+              echo "gh attestation verify oci://${ORG}/${name}@$(cat "${RUNNER_TEMP}/digests/${name}") --repo ${GH_REPO}"
+            done
+            echo '```'
+          } > "${notes}"
+
+          gh release create "${TAG}" "${release_flags[@]}" --notes-file "${notes}"

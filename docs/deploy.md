@@ -1,0 +1,178 @@
+# Deploying and operating ate-mesh
+
+Production setup for the Helm chart, regional TLS and key rotation, PostgreSQL persistence, gRPC adapters, and policy debugging.
+For ingress routing and spend APIs, see [docs/ingress.md](ingress.md) and [docs/metering.md](metering.md).
+
+## Inputs
+
+| Input | Source | Purpose |
+| --- | --- | --- |
+| `MESH_CONFIG` | [Coordination](../examples/coordination.yaml) or [ingress](../examples/ingress.yaml) YAML | Listeners, adapters, limits, and extensions |
+| `MESH_POLICY` | [Multi-zone policy](../examples/multi-zone-policy.yaml) | Directed rules and admin zones per tenant |
+| `MESH_CREDENTIAL` | Tenant admin runtime credential | Authenticates `mesh explain` |
+| `MESH_CONTROL_URL` | Control plane base URL | Resolves live actors for `mesh explain` |
+| `x-mesh-authorization` | `Bearer <credential>` on `/mcp` and sandbox requests | Verified via `RuntimeService.VerifyCaller` |
+| `MESH_METER_DATA_DIR` | Writable volume per broker pod | Persists the pre-dispatch attempt journal across restarts |
+| `cluster.distributionTls.secretName` | Regional Secret (`tls.crt`, `tls.key`, `ca.crt`) | Mutual TLS between BEAM peers in one region |
+| `replyKeys.secretName` | Kubernetes Secret (`keys.json`) | Shared signing key ring for reply tokens across replicas |
+
+## Images and local builds
+
+Each release publishes these images to `ghcr.io/jomcgi-org/`, with the tags `vX.Y.Z` and `X.Y.Z`:
+
+| Image | Build from the repository root |
+| --- | --- |
+| `ate-mesh` | `docker build -t ate-mesh .` |
+| `ate-mesh-envoy` | `docker build -t ate-mesh-envoy envoy-module` |
+| `ate-mesh-kubernetes-adapter` | `docker build -f examples/Dockerfile --target kubernetes -t ate-mesh-kubernetes-adapter .` |
+| `ate-mesh-substrate-adapter` | `docker build -f examples/Dockerfile --target substrate -t ate-mesh-substrate-adapter .` |
+| `ate-mesh-meter-adapter` | `docker build -f examples/Dockerfile --target meter -t ate-mesh-meter-adapter .` |
+
+The control plane image holds the release with its Erlang runtime. Check a local build with its health endpoint:
+
+```bash
+docker run --rm -d --name mesh -p 127.0.0.1:4000:4000 ate-mesh
+curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:4000/healthz
+docker stop mesh
+```
+
+To work without Docker, install Elixir 1.18, OTP 27 and `protoc`. Then run these commands from `control/`:
+
+```bash
+mix deps.get && mix test && mix escript.build
+```
+
+`mix test` skips the tests whose tools are absent. [ci.yml](../.github/workflows/ci.yml) sets the variables for PostgreSQL, Envoy, the module and the adapters.
+
+Check a change to the chart with Helm and `yq`:
+
+```bash
+helm lint charts/ate-mesh
+charts/ate-mesh/chart_test.sh
+```
+
+## Deploy the control plane
+
+The released chart pins the control plane and Envoy images by digest. Add `--version` to select a release.
+To install from a clone, replace `oci://ghcr.io/jomcgi-org/charts/ate-mesh` with `./charts/ate-mesh`, and select the images in [values.yaml](../charts/ate-mesh/values.yaml).
+
+Resources get the name `<release>-ate-mesh`. Set `fullnameOverride` to change it. An existing release keeps its StatefulSet only if its name and selector stay the same, so also set `nameOverride` to the old chart name.
+
+### Single replica (dev or small footprint)
+
+```bash
+helm upgrade --install mesh oci://ghcr.io/jomcgi-org/charts/ate-mesh --set replicaCount=1
+kubectl rollout status statefulset/mesh-ate-mesh
+```
+
+With `replicaCount=1`, the chart disables BEAM distribution and omits the PodDisruptionBudget. The in-memory mailbox uses an ephemeral reply key, so pod restarts invalidate outstanding reply tokens unless you set `replyKeys.secretName`.
+
+### Regional deployment (3+ replicas)
+
+The chart defaults to three replicas. Provision the [regional secrets](#regional-secrets-and-key-rotation) before installing or scaling above one replica, then supply `adapters.runtime.endpoint`, adapter secrets, and `policy.tenants` in a values file:
+
+```bash
+helm upgrade --install mesh oci://ghcr.io/jomcgi-org/charts/ate-mesh -f my-values.yaml
+```
+
+The default policy denies all traffic. NetworkPolicy restricts BEAM distribution ports to release peers, and restricts HTTP to peers and same-namespace pods matching `networkPolicy.httpClientSelector` (by default, label `/mcp` client pods with `session-mesh.io/client: "true"`).
+
+## Regional secrets and key rotation
+
+Run one Helm release per region. Distribution TLS activates automatically at two or more replicas (force it on one replica with `cluster.distributionTls.enabled=true`).
+
+- **With cert-manager:** Set `cluster.distributionTls.autoProvision.enabled=true` to generate a regional CA, peer certificate, and cookie Secret. You can also enable `autoProvision.certManager.enabled` or `autoProvision.cookie.enabled` individually; with either flag enabled, `cookieSecretName` defaults to `<fullname>-dist-cookie`. Helm reuses the generated cookie Secret across upgrades and retains it on uninstall. Because offline GitOps renderers cannot look up an existing cookie Secret, leave cookie auto-generation off in GitOps and supply the cookie separately.
+- **Manual TLS:** Put `tls.crt`, `tls.key`, and `ca.crt` in `mesh-dist-tls` with one SPIFFE URI SAN per certificate matching `cluster.dataRegion` (for example, `spiffe://mesh.local/region/eu-west-1/node`). Supply the BEAM cookie in the `cookie` key of the same Secret, or point `cluster.distributionTls.cookieSecretName` (and `cookieSecretKey`, default `cookie`) to a separate Secret.
+
+### Shared reply signing keys
+
+Every replica in a region needs the same `keys.json` in `replyKeys.secretName` (`mesh-reply-keys` by default when distribution is on). Format it as JSON (`{"keys": [{"kid": "v1", "key": "<base64-32B>"}]}`) or one `kid:base64` entry per line, giving each key a unique `kid` and generating 32 random bytes with `openssl rand -base64 32`. You can clear `replyKeys.secretName` only at zero replicas or with distribution disabled.
+
+The first key signs new tokens; all listed keys verify existing ones. Replicas load `keys.json` at startup. To rotate without dropping active reply tokens, finish each rollout before starting the next step:
+
+1. Append the new key after the active key and roll all replicas.
+2. Move the new key to the first position and roll all replicas again.
+3. Wait at least the longest token lifetime after the final replica restarts.
+4. Remove the old key and roll once more.
+
+## Persistent mailboxes and routes
+
+By default, session inboxes and pending asks stay in memory and are lost on replica restart. To persist them:
+
+1. Ensure every replica is running a release that supports `adapters.mailboxStore`.
+2. Set `adapters.mailboxStore.backend=postgres`, `adapters.mailboxStore.dsnSecretName`, and `replyKeys.secretName`.
+
+`mailboxStore` accepts the same PostgreSQL DSN options as `routeStore` (SCRAM-SHA-256, `sslmode` values `disable`, `prefer`, `require`, `verify-ca`, `verify-full`, and `sslrootcert` for a private CA) and may target a separate database. If PostgreSQL is unreachable, the control plane refuses messages it cannot persist.
+
+For durable route storage (`disk` or `postgres`), see [docs/ingress.md](ingress.md#readable-and-named-routes).
+
+## Connect gRPC adapters
+
+Start `kubernetes-adapter`, `substrate-adapter`, or `meter-adapter` with `-tls-cert` and `-tls-key` covering the endpoint hostname. Plaintext listeners are for isolated local tests only.
+
+Configure each client under `adapters.runtime`, `adapters.provisioner`, or `adapters.meter`:
+
+- **Server TLS:** Set `endpoint` (`host:port`) and `tlsSecretName` (Secret containing `ca.crt`). The chart mounts it read-only and sets `MESH_*_TLS_CA_FILE`.
+- **Mutual TLS:** Pass `-tls-ca` to the adapter server, set `tlsMtls=true`, and include `tls.crt` and `tls.key` in the client Secret.
+- **Bearer auth:** Set `authSecretName` (key `authSecretKey`, default `token`) and pass the same token to the adapter via `MESH_ADAPTER_AUTH_TOKEN`. Live backends require this bearer even when mTLS is enabled.
+
+### Kubernetes adapter
+
+`kubernetes-adapter` verifies ServiceAccount tokens and wakes labelled Deployments in one namespace:
+
+```bash
+kubernetes-adapter -listen=0.0.0.0:50051 \
+  -tls-cert=/etc/adapter/tls.crt -tls-key=/etc/adapter/tls.key \
+  -tenant-id=t1 -kube-namespace=sandboxes \
+  -kube-api-url=https://kubernetes.default.svc \
+  -kube-token-file=/var/run/secrets/kubernetes.io/serviceaccount/token
+```
+
+| Flag | Purpose |
+| --- | --- |
+| `-kube-token-file` | File with the ServiceAccount token. The adapter reads it on each request, so it follows the rotation of a projected token. |
+| `-kube-token-env` | Environment variable with a token that does not rotate. Set this flag or `-kube-token-file`. |
+| `-kube-ca` | CA bundle (PEM) of the API server. The default is the CA of the pod ServiceAccount if it is present, or else the system roots. |
+
+The ServiceAccount needs `create` on `tokenreviews`, `get` and `list` on `pods`, `get` on `serviceaccounts`, `list` on `services`, and `list` and `patch` on `deployments`.
+
+### Substrate adapter
+
+Set `-api-url`, `-router-base-url` and `-tenant-id`. If a private CA signed the certificate of the Substrate API, pass its PEM bundle in `-api-tls-ca`; the default is the system roots. `-api-token-env` names an optional variable with the API bearer token.
+
+### Per-pod projected tokens for meter holders
+
+When the meter binds each reservation to a single broker pod, set `adapters.meter.projectedTokenAudience` (for example, `session-mesh-meter`). Kubernetes projects a distinct, short-lived ServiceAccount token into each replica at `/var/run/secrets/mesh-meter/token` and rotates it before expiry.
+
+The broker reads `MESH_METER_AUTH_TOKEN_FILE` on every RPC (taking precedence over `authSecretName`) and fails closed if the file is missing or empty. A custom `MeterService` can check this token with the Kubernetes `TokenReview` API and bind each caller to its `authentication.kubernetes.io/pod-name`. The included `meter-adapter` uses a single shared bearer token.
+
+## Optional frontends
+
+Enable `extensions.acp.enabled` for user ACP threads or `extensions.room.enabled` for multiplayer room events. Both keep state in local node ETS with no cross-replica sync or failover. Run them on one replica, or explicitly acknowledge non-HA behavior above one replica by setting `extensions.acp.allowNonHaMultiReplica=true` or `extensions.room.allowNonHaMultiReplica=true`.
+
+## Debug policy with `mesh explain`
+
+Export a tenant admin credential in `MESH_CREDENTIAL` and run the CLI from `control/`. Set `MESH_CONTROL_URL` (HTTPS or loopback HTTP, without `/explain`) to resolve live actors against the running cluster via `POST /explain`:
+
+```bash
+./mesh explain --tenant t1 alice bob
+./mesh explain --tenant t1 --zone coder reviewer
+```
+
+Prefix a runtime route ID with `route:`. Pass `--zone` to evaluate literal zone names. Unsetting `MESH_CONTROL_URL` evaluates locally from `MESH_CONFIG` and `MESH_POLICY` without access to live session state.
+
+## Migrate an existing Compose volume
+
+Docker Compose only initializes the `mesh` database password when creating a new volume. If you reuse an existing volume, set `MESH_DEV_PG_PASS` to the current `mesh` password and export `MESH_DEV_METER_TOKEN`.
+
+If an older volume lacks a SCRAM password, connect as a database admin before upgrading Compose, run `SET password_encryption = 'scram-sha-256';` followed by `\password mesh`, and enter `MESH_DEV_PG_PASS`.
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Local sandbox hostname does not resolve | System resolver does not handle wildcard `*.localhost` | Pass `--resolve dev-00000000000000000000000000000001.apps.localhost:8080:127.0.0.1` to `curl` |
+| `/mcp` returns HTTP 401 | Missing or expired mesh credential | Send `x-mesh-authorization: Bearer <token>`; recreate the local runtime fixture after its 2-day expiry |
+| Policy reload or `explain` returns `audit_unavailable` | Audit sink is down (fail-closed per `MESH-12`) | Restore the audit sink and retry |
+| `/mcp` returns HTTP 429 | Session, payload, or mailbox ceiling hit | Drain inbox messages with `ack` or raise the limit in `limits` |
+| `/readyz` returns 503 with `dynamicModule.enabled=true` | Envoy module has not acquired a control-plane lease | Check Envoy sidecar logs and `/run/mesh-envoy/control.sock` permissions |
