@@ -47,6 +47,7 @@ Each artifact has a keyless `cosign` signature and SLSA build provenance.
 | `ate-mesh-envoy` | `linux/amd64` |
 | `ate-mesh-kubernetes-adapter`, `ate-mesh-substrate-adapter`, `ate-mesh-meter-adapter` | `linux/amd64`, `linux/arm64` |
 | `charts/ate-mesh`, with the first two images pinned by digest | Helm OCI chart |
+| `charts/ate-mesh-substrate-adapter`, with its image pinned by digest | Helm OCI chart |
 
 ```bash
 gh attestation verify oci://ghcr.io/jomcgi-org/ate-mesh@sha256:<digest> \

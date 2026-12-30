@@ -1,0 +1,100 @@
+{{- /* Refuse values with which a container would not start, or would do nothing. */ -}}
+{{- $collector := .Values.cgroupCollector -}}
+{{- if not (or .Values.adapter.enabled $collector.enabled) -}}
+{{- fail "enable adapter.enabled, cgroupCollector.enabled or both" -}}
+{{- end -}}
+{{- if .Values.adapter.enabled -}}
+{{- if not .Values.tls.serverSecretName -}}
+{{- fail "tls.serverSecretName is required when adapter.enabled is true" -}}
+{{- end -}}
+{{- if not (or .Values.tls.clientCaEnabled .Values.authSecretName) -}}
+{{- fail "tls.clientCaEnabled=false requires authSecretName, because the adapter must authenticate its callers" -}}
+{{- end -}}
+{{- if not .Values.tenantId -}}
+{{- fail "tenantId is required when adapter.enabled is true" -}}
+{{- end -}}
+{{- if not .Values.ate.apiAddr -}}
+{{- fail "ate.apiAddr is required when adapter.enabled is true" -}}
+{{- end -}}
+{{- if not .Values.ate.routerBaseUrl -}}
+{{- fail "ate.routerBaseUrl is required when adapter.enabled is true" -}}
+{{- end -}}
+{{- if not .Values.ate.jwtIssuer -}}
+{{- fail "ate.jwtIssuer is required when adapter.enabled is true" -}}
+{{- end -}}
+{{- if not .Values.ate.jwtAudience -}}
+{{- fail "ate.jwtAudience is required when adapter.enabled is true" -}}
+{{- end -}}
+{{- if not .Values.zoneMap -}}
+{{- fail "zoneMap must map at least one atespace to a zone when adapter.enabled is true" -}}
+{{- end -}}
+{{- range $atespace, $zone := .Values.zoneMap -}}
+{{- if or (not (trim (printf "%v" $atespace))) (not (trim (printf "%v" $zone))) -}}
+{{- fail "zoneMap keys and values must be non-empty strings" -}}
+{{- end -}}
+{{- end -}}
+{{- $bundle := .Values.ate.caTrustBundle -}}
+{{- if and $bundle.name .Values.ate.caSecretName -}}
+{{- fail "set ate.caTrustBundle.name or ate.caSecretName, not both" -}}
+{{- end -}}
+{{- if not (or $bundle.name $bundle.signerName .Values.ate.caSecretName) -}}
+{{- fail "ate needs caTrustBundle.name, caTrustBundle.signerName or caSecretName" -}}
+{{- end -}}
+{{- $callers := .Values.serviceCallers -}}
+{{- if and $callers.enabled $callers.callers (not $callers.tokenAudience) -}}
+{{- fail "serviceCallers.callers requires serviceCallers.tokenAudience" -}}
+{{- end -}}
+{{- $meter := .Values.meter -}}
+{{- if $meter.enabled -}}
+{{- if not (and $meter.endpoint $meter.tokenAudience) -}}
+{{- fail "meter.enabled requires meter.endpoint and meter.tokenAudience" -}}
+{{- end -}}
+{{- if and $meter.caTrustBundleName $meter.caSecretName -}}
+{{- fail "set meter.caTrustBundleName or meter.caSecretName, not both" -}}
+{{- end -}}
+{{- if and (not .Values.tls.clientCaEnabled) (eq (include "substrate-adapter.meterCaFile" .) (printf "%s/ca.crt" (include "substrate-adapter.tlsDir" .))) -}}
+{{- fail "tls.clientCaEnabled=false mounts no ca.crt: set meter.caTrustBundleName, meter.caSecretName or another meter.caPath" -}}
+{{- end -}}
+{{- end -}}
+{{- if .Values.computeIngest.enabled -}}
+{{- if not $meter.enabled -}}
+{{- fail "computeIngest.enabled requires meter.enabled" -}}
+{{- end -}}
+{{- if not (and .Values.computeIngest.callers .Values.computeIngest.tokenAudience) -}}
+{{- fail "computeIngest.enabled requires computeIngest.callers and computeIngest.tokenAudience" -}}
+{{- end -}}
+{{- end -}}
+{{- if and (include "substrate-adapter.tokenReview" .) (not $callers.kubeTokenReviewUrl) -}}
+{{- fail "serviceCallers.kubeTokenReviewUrl is required to check ServiceAccount tokens" -}}
+{{- end -}}
+{{- end -}}
+{{- if $collector.enabled -}}
+{{- if not (or $collector.ingestUrl (and .Values.adapter.enabled .Values.computeIngest.enabled)) -}}
+{{- fail "cgroupCollector.ingestUrl is required without adapter.enabled and computeIngest.enabled" -}}
+{{- end -}}
+{{- if and $collector.ingestUrl (not (hasPrefix "https://" $collector.ingestUrl)) -}}
+{{- fail "cgroupCollector.ingestUrl must use https://" -}}
+{{- end -}}
+{{- if not $collector.ingestTokenAudience -}}
+{{- fail "cgroupCollector.ingestTokenAudience is required" -}}
+{{- end -}}
+{{- if and $collector.ingestTrustBundleName $collector.ingestCaSecretName -}}
+{{- fail "set cgroupCollector.ingestTrustBundleName or cgroupCollector.ingestCaSecretName, not both" -}}
+{{- end -}}
+{{- $collectorName := include "substrate-adapter.collectorName" . -}}
+{{- $collectorNamespace := include "substrate-adapter.collectorNamespace" . -}}
+{{- /* When the chart derives the ingest URL for its own adapter, the collector must be admitted. */ -}}
+{{- if and .Values.adapter.enabled .Values.computeIngest.enabled (not $collector.ingestUrl) -}}
+{{- $collectorCaller := printf "%s/%s" $collectorNamespace $collectorName -}}
+{{- if not (has $collectorCaller .Values.computeIngest.callers) -}}
+{{- fail (printf "computeIngest.callers must include %s when cgroupCollector uses the chart's adapter" $collectorCaller) -}}
+{{- end -}}
+{{- if ne $collector.ingestTokenAudience .Values.computeIngest.tokenAudience -}}
+{{- fail "cgroupCollector.ingestTokenAudience must match computeIngest.tokenAudience when cgroupCollector uses the chart's adapter" -}}
+{{- end -}}
+{{- end -}}
+{{- /* Avoid Service selector overlap and duplicate ServiceAccount names in the same namespace. */ -}}
+{{- if and .Values.adapter.enabled (eq $collectorNamespace .Release.Namespace) (or (eq $collectorName (include "substrate-adapter.name" .)) (eq $collectorName (include "substrate-adapter.fullname" .))) -}}
+{{- fail "cgroupCollector.name must differ from the adapter's name and fullname in the same namespace" -}}
+{{- end -}}
+{{- end -}}

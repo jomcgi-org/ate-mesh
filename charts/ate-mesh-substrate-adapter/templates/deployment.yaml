@@ -1,0 +1,271 @@
+{{- if .Values.adapter.enabled }}
+{{- $tlsDir := include "substrate-adapter.tlsDir" . }}
+{{- $tokenReview := include "substrate-adapter.tokenReview" . }}
+{{- $meterCa := and .Values.meter.enabled (or .Values.meter.caTrustBundleName .Values.meter.caSecretName) }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "substrate-adapter.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "substrate-adapter.labels" . | nindent 4 }}
+spec:
+  replicas: {{ int .Values.replicaCount }}
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      {{- include "substrate-adapter.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "substrate-adapter.labels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "substrate-adapter.fullname" . }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: substrate-adapter
+          image: {{ include "substrate-adapter.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - {{ printf "--listen=:%d" (int .Values.service.port) | quote }}
+            {{- with .Values.metrics }}
+            {{- if .enabled }}
+            - {{ printf "--metrics-listen=:%d" (int .port) | quote }}
+            {{- with .wakeDemandMetric }}
+            - {{ printf "--wake-demand-metric=%s" . | quote }}
+            {{- end }}
+            {{- with .wakeDemandTtl }}
+            - {{ printf "--wake-demand-ttl=%s" . | quote }}
+            {{- end }}
+            {{- with .wakeHandoffGrace }}
+            - {{ printf "--wake-handoff-grace=%s" . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            - {{ printf "--tls-cert=%s/tls.crt" $tlsDir | quote }}
+            - {{ printf "--tls-key=%s/tls.key" $tlsDir | quote }}
+            {{- if .Values.tls.clientCaEnabled }}
+            - {{ printf "--tls-ca=%s/ca.crt" $tlsDir | quote }}
+            {{- end }}
+            - {{ printf "--tenant-id=%s" .Values.tenantId | quote }}
+            {{- with .Values.humanAdminZones }}
+            - {{ printf "--human-admin-zones=%s" . | quote }}
+            {{- end }}
+            {{- with .Values.clusterDomain }}
+            - {{ printf "--cluster-domain=%s" . | quote }}
+            {{- end }}
+            {{- with .Values.resumeRetryTimeout }}
+            - {{ printf "--resume-retry-timeout=%s" . | quote }}
+            {{- end }}
+            {{- with .Values.ate }}
+            - {{ printf "--ate-api-addr=%s" .apiAddr | quote }}
+            - {{ printf "--ate-api-server-name=%s" .apiServerName | quote }}
+            - "--ate-api-ca-file=/var/run/secrets/ate-ca/ca.crt"
+            - "--ate-api-token-file=/var/run/secrets/ate/token"
+            {{- if .previewAllowed }}
+            - "--ate-preview-allowed=true"
+            {{- end }}
+            {{- if not .preconditions }}
+            - "--ate-preconditions=false"
+            {{- end }}
+            - {{ printf "--router-base-url=%s" .routerBaseUrl | quote }}
+            - {{ printf "--router-mode=%s" .routerMode | quote }}
+            - {{ printf "--jwt-issuer=%s" .jwtIssuer | quote }}
+            - {{ printf "--jwt-audience=%s" .jwtAudience | quote }}
+            - "--jwt-ca-file=/var/run/secrets/ate-ca/ca.crt"
+            {{- with .jwtJwksUrl }}
+            - {{ printf "--jwt-jwks-url=%s" . | quote }}
+            {{- end }}
+            {{- with .jwtAllowedAlgs }}
+            - {{ printf "--jwt-allowed-algs=%s" (join "," .) | quote }}
+            {{- end }}
+            {{- end }}
+            - {{ printf "--zone-map=%s" (toJson .Values.zoneMap) | quote }}
+            {{- with .Values.poolMap }}
+            - {{ printf "--pool-map=%s" (toJson .) | quote }}
+            {{- end }}
+            {{- with .Values.templateMap }}
+            - {{ printf "--template-map=%s" (toJson .) | quote }}
+            {{- end }}
+            {{- with .Values.egressPolicyMap }}
+            - {{ printf "--egress-policy-map=%s" (toJson .) | quote }}
+            {{- end }}
+            {{- if and .Values.serviceCallers.enabled .Values.serviceCallers.callers }}
+            - {{ printf "--service-callers=%s" (toJson .Values.serviceCallers.callers) | quote }}
+            - {{ printf "--service-token-audience=%s" .Values.serviceCallers.tokenAudience | quote }}
+            {{- end }}
+            {{- if $tokenReview }}
+            - {{ printf "--kube-tokenreview-url=%s" .Values.serviceCallers.kubeTokenReviewUrl | quote }}
+            - "--kube-ca=/var/run/secrets/kube-api/ca.crt"
+            - "--kube-bearer-file=/var/run/secrets/kube-api/token"
+            {{- end }}
+            {{- if .Values.meter.enabled }}
+            - {{ printf "--meter-endpoint=%s" .Values.meter.endpoint | quote }}
+            - "--meter-auth-token-file=/var/run/secrets/meter/token"
+            {{- with include "substrate-adapter.meterCaFile" . }}
+            - {{ printf "--meter-tls-ca=%s" . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.computeIngest.enabled }}
+            - {{ printf "--compute-ingest-listen=:%d" (int .Values.computeIngest.port) | quote }}
+            - {{ printf "--compute-ingest-tls-cert=%s/tls.crt" $tlsDir | quote }}
+            - {{ printf "--compute-ingest-tls-key=%s/tls.key" $tlsDir | quote }}
+            - {{ printf "--collector-callers=%s" (join "," .Values.computeIngest.callers) | quote }}
+            - {{ printf "--collector-token-audience=%s" .Values.computeIngest.tokenAudience | quote }}
+            {{- end }}
+          {{- with .Values.authSecretName }}
+          env:
+            - name: MESH_ADAPTER_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: {{ $.Values.authSecretKey | quote }}
+          {{- end }}
+          ports:
+            - name: grpc
+              containerPort: {{ int .Values.service.port }}
+              protocol: TCP
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ int .Values.metrics.port }}
+              protocol: TCP
+            {{- end }}
+            {{- if .Values.computeIngest.enabled }}
+            - name: ingest
+              containerPort: {{ int .Values.computeIngest.port }}
+              protocol: TCP
+            {{- end }}
+          readinessProbe:
+            tcpSocket:
+              port: grpc
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: grpc
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - { name: tls, mountPath: {{ $tlsDir }}, readOnly: true }
+            - { name: ate-token, mountPath: /var/run/secrets/ate, readOnly: true }
+            - { name: ate-ca, mountPath: /var/run/secrets/ate-ca, readOnly: true }
+            {{- if $tokenReview }}
+            - { name: kube-api, mountPath: /var/run/secrets/kube-api, readOnly: true }
+            {{- end }}
+            {{- if .Values.meter.enabled }}
+            - { name: meter-token, mountPath: /var/run/secrets/meter, readOnly: true }
+            {{- end }}
+            {{- if $meterCa }}
+            - { name: meter-ca, mountPath: {{ include "substrate-adapter.meterCaDir" . }}, readOnly: true }
+            {{- end }}
+      volumes:
+        - name: tls
+          secret:
+            secretName: {{ .Values.tls.serverSecretName | quote }}
+            defaultMode: 0440
+            items:
+              - { key: tls.crt, path: tls.crt }
+              - { key: tls.key, path: tls.key }
+              {{- if .Values.tls.clientCaEnabled }}
+              - { key: ca.crt, path: ca.crt }
+              {{- end }}
+        - name: ate-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: {{ .Values.ate.apiTokenAudience | quote }}
+                  expirationSeconds: {{ int .Values.ate.apiTokenExpirationSeconds }}
+                  path: token
+        - name: ate-ca
+          {{- if .Values.ate.caSecretName }}
+          secret:
+            secretName: {{ .Values.ate.caSecretName | quote }}
+            defaultMode: 0440
+            items:
+              - { key: ca.crt, path: ca.crt }
+          {{- else }}
+          projected:
+            defaultMode: 0440
+            sources:
+              - clusterTrustBundle:
+                  {{- with .Values.ate.caTrustBundle }}
+                  {{- if .name }}
+                  name: {{ .name | quote }}
+                  {{- else }}
+                  signerName: {{ .signerName | quote }}
+                  # An absent selector would match no bundle.
+                  labelSelector:
+                    {{- toYaml (.labelSelector | default dict) | nindent 20 }}
+                  {{- end }}
+                  {{- end }}
+                  path: ca.crt
+          {{- end }}
+        {{- if $tokenReview }}
+        - name: kube-api
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  expirationSeconds: {{ int .Values.serviceCallers.kubeTokenExpirationSeconds }}
+                  path: token
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - { key: ca.crt, path: ca.crt }
+        {{- end }}
+        {{- if .Values.meter.enabled }}
+        - name: meter-token
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: {{ .Values.meter.tokenAudience | quote }}
+                  expirationSeconds: {{ int .Values.meter.tokenExpirationSeconds }}
+                  path: token
+        {{- end }}
+        {{- if $meterCa }}
+        - name: meter-ca
+          {{- if .Values.meter.caSecretName }}
+          secret:
+            secretName: {{ .Values.meter.caSecretName | quote }}
+            defaultMode: 0440
+            items:
+              - { key: ca.crt, path: ca.crt }
+          {{- else }}
+          projected:
+            defaultMode: 0440
+            sources:
+              - clusterTrustBundle:
+                  name: {{ .Values.meter.caTrustBundleName | quote }}
+                  path: ca.crt
+          {{- end }}
+        {{- end }}
+{{- end }}

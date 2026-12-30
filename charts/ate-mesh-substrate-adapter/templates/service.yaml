@@ -1,0 +1,30 @@
+{{- if .Values.adapter.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "substrate-adapter.serviceName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "substrate-adapter.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "substrate-adapter.selector" . | nindent 4 }}
+  ports:
+    - name: grpc
+      port: {{ int .Values.service.port }}
+      targetPort: grpc
+      protocol: TCP
+    {{- if .Values.metrics.enabled }}
+    - name: metrics
+      port: {{ int .Values.metrics.port }}
+      targetPort: metrics
+      protocol: TCP
+    {{- end }}
+    {{- if .Values.computeIngest.enabled }}
+    - name: ingest
+      port: {{ int .Values.computeIngest.port }}
+      targetPort: ingest
+      protocol: TCP
+    {{- end }}
+{{- end }}

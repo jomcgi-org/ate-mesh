@@ -44,11 +44,13 @@ mix deps.get && mix test && mix escript.build
 
 `mix test` skips the tests whose tools are absent. [ci.yml](../.github/workflows/ci.yml) sets the variables for PostgreSQL, Envoy, the module and the adapters.
 
-Check a change to the chart with Helm and `yq`:
+Check a change to a chart with Helm and `yq`. With `ADAPTER_BIN`, the second test starts that build of the adapter with the rendered flags:
 
 ```bash
-helm lint charts/ate-mesh
-charts/ate-mesh/chart_test.sh
+helm lint charts/ate-mesh charts/ate-mesh-substrate-adapter
+YQ_BIN=yq charts/ate-mesh/chart_test.sh
+go build -o /tmp/substrate-adapter ./adapters/substrate
+YQ_BIN=yq ADAPTER_BIN=/tmp/substrate-adapter charts/ate-mesh-substrate-adapter/chart_test.sh
 ```
 
 ## Deploy the control plane
@@ -214,9 +216,48 @@ Idle pools report `0`, so an autoscaler always finds the series. The labels neve
 | `--meter-tls-ca`, `--meter-tls-server-name` | CA bundle and TLS server name of the meter. The defaults are the system roots and the target host. |
 | `--meter-tls-cert`, `--meter-tls-key` | Optional client certificate for a meter with mutual TLS. |
 
+### Install the Substrate adapter with Helm
+
+The released chart `ate-mesh-substrate-adapter` runs the adapter, and optionally the [cgroup collector](#collect-sandbox-cpu-and-memory) on each node. One digest pins the image of both. Put your settings in a values file:
+
+```yaml
+tenantId: t1
+tls: { serverSecretName: adapter-tls } # tls.crt, tls.key and ca.crt
+zoneMap: { dev: coder }
+templateMap: { coder: { atespace: dev, name: coder-base } }
+# Optional: compute usage of the sandboxes.
+meter: { enabled: true, endpoint: "meter.mesh.svc:50052" }
+computeIngest:
+  enabled: true
+  callers: [mesh/adapter-ate-mesh-substrate-adapter-cgroup-collector]
+cgroupCollector:
+  enabled: true
+  ingestTrustBundleName: adapter-ca # or ingestCaSecretName
+```
+
+```bash
+helm upgrade --install adapter oci://ghcr.io/jomcgi-org/charts/ate-mesh-substrate-adapter \
+  --namespace mesh -f adapter-values.yaml
+```
+
+- **Names:** the resources get the name `<release>-ate-mesh-substrate-adapter`. Keep the existing Helm release name (`app.kubernetes.io/instance`) and set `nameOverride` and `fullnameOverride` to preserve the names and selectors of an existing Deployment. `cgroupCollector.name` does the same for an existing DaemonSet, whose only selector label must be `app.kubernetes.io/name`.
+- **Callers:** the adapter requires client certificates that `ca.crt` of `tls.serverSecretName` signed. `authSecretName` adds a bearer token, which is required with `tls.clientCaEnabled=false`.
+- **Substrate CA:** the defaults select the ClusterTrustBundles of `servicedns.podcert.ate.dev/identity`. Set `ate.caTrustBundle.name` for one bundle, or `ate.caSecretName` for a Secret with `ca.crt`.
+- **Meter CA:** the default is `ca.crt` of `tls.serverSecretName`. Set `meter.caTrustBundleName` or `meter.caSecretName` for another CA.
+- **Collector:** list its ServiceAccount in `computeIngest.callers`. `cgroupCollector.namespace` can select another namespace, in which the image pull Secrets and `ingestCaSecretName` must exist. To run only the collector, set `adapter.enabled=false` and `cgroupCollector.ingestUrl`. The namespace must permit `hostPath` volumes.
+
+With `serviceCallers` or `computeIngest`, the ServiceAccount of the adapter must create TokenReviews. The chart does not grant this cluster-wide permission:
+
+```bash
+kubectl create clusterrolebinding adapter-tokenreview --clusterrole=system:auth-delegator \
+  --serviceaccount=mesh:adapter-ate-mesh-substrate-adapter
+```
+
+[values.yaml](../charts/ate-mesh-substrate-adapter/values.yaml) describes all settings.
+
 ### Collect sandbox CPU and memory
 
-The Substrate adapter image also holds a node collector. Run it as a DaemonSet with `--mode=cgroup-collector`. It reads the cgroup counters of each gVisor sandbox on its node and sends them to `--compute-ingest-listen` of the Substrate adapter, which attributes them to an activation:
+The Substrate adapter image also holds a node collector. Run it as a DaemonSet with `--mode=cgroup-collector`, for example with `cgroupCollector.enabled` of the [Helm chart](#install-the-substrate-adapter-with-helm). It reads the cgroup counters of each gVisor sandbox on its node and sends them to `--compute-ingest-listen` of the Substrate adapter, which attributes them to an activation:
 
 ```mermaid
 flowchart LR
