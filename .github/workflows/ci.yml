@@ -261,10 +261,11 @@ jobs:
       - name: Start the control plane and check /healthz
         run: |
           set -euo pipefail
+          # Without a configuration, the control plane listens on loopback only.
           docker run -d --name mesh --read-only --tmpfs /tmp --cap-drop ALL \
-            -p 127.0.0.1:14000:4000 ate-mesh:ci
+            --network host ate-mesh:ci
           for _ in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:14000/healthz; then
+            if curl -fsS http://127.0.0.1:4000/healthz; then
               test "$(docker exec mesh id -u)" = 65532
               docker stop --timeout 30 mesh
               test "$(docker inspect -f '{{.State.ExitCode}}' mesh)" = 0

@@ -28,10 +28,10 @@ Each release publishes these images to `ghcr.io/jomcgi-org/`, with the tags `vX.
 | `ate-mesh-substrate-adapter` | `docker build -f examples/Dockerfile --target substrate -t ate-mesh-substrate-adapter .` |
 | `ate-mesh-meter-adapter` | `docker build -f examples/Dockerfile --target meter -t ate-mesh-meter-adapter .` |
 
-The control plane image holds the release with its Erlang runtime. Check a local build with its health endpoint:
+The control plane image holds the release with its Erlang runtime. Without `MESH_CONFIG` it listens on loopback only, so check a local build in the host network (Linux):
 
 ```bash
-docker run --rm -d --name mesh -p 127.0.0.1:4000:4000 ate-mesh
+docker run --rm -d --name mesh --network host ate-mesh
 curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:4000/healthz
 docker stop mesh
 ```
