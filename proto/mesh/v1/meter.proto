@@ -130,6 +130,8 @@ message InfraUsage {
   uint64 snapshot_mib = 4;
   uint64 egress_bytes = 5;
   string pool_class = 6;
+  // Kernel high-water mark of the whole activation. Absent means not measured.
+  optional uint64 memory_peak_mib = 7;
 }
 
 message EmitUsageRequest {

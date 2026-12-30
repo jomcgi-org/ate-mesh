@@ -186,6 +186,23 @@ defmodule Mesh.MetricsTest do
     end
   end
 
+  test "infra envelopes export the memory peak, and zero is not the same as absent" do
+    names = fn attrs ->
+      for %{key: key, value: %{intValue: value}} <- Metrics.otel_envelope(:infra, attrs).attributes,
+          do: {key, value}
+    end
+
+    assert names.(%{cpu_ms: 9, memory_peak_mib: 512, pool_class: "private"}) ==
+             [{"cpu_ms", "9"}, {"memory_peak_mib", "512"}]
+
+    assert names.(%{"memory_peak_mib" => 0}) == [{"memory_peak_mib", "0"}]
+    assert names.(%{cpu_ms: 9, memory_peak_mib: nil}) == [{"cpu_ms", "9"}]
+    # OTLP intValue is a signed 64-bit integer; clamp uint64 values above MaxInt64.
+    assert names.(%{memory_peak_mib: 18_446_744_073_709_551_615}) ==
+             [{"memory_peak_mib", "9223372036854775807"}]
+    assert Metrics.otel_envelope(:turn, %{memory_peak_mib: 512}).attributes == []
+  end
+
   defmodule Stub do
     def reserve(_observer, %{request_hash: "outage"}, _opts), do: {:error, :unavailable}
 

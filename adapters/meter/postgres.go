@@ -9,7 +9,6 @@ import (
 	"errors"
 	"log"
 	"maps"
-	"net/url"
 	"slices"
 	"strconv"
 	"time"
@@ -27,6 +26,7 @@ var meterSchema string
 type postgresStore struct {
 	db        *sql.DB
 	bucketPct uint64
+	infra     *infraMetrics // Nil without a metrics listener.
 }
 
 // database/sql rejects uint64 arguments above MaxInt64. Pass decimal text
@@ -77,21 +77,27 @@ func newPostgresServer(dsn string, f fixture) (*server, error) {
 
 // Each transaction runs the same ledger transitions as the memory adapter,
 // on just the locked rows. Discard the working set after commit or rollback.
-// Lock order is request ID, reservations, token claims, accounts, events, CPU.
+// Lock order is request ID, reservations, token claims, accounts, events, CPU,
+// infra usage.
 // READ COMMITTED gives each waiting locker the latest committed row.
 type meterTx struct {
 	*sql.Tx
 	ctx context.Context
 	*ledger
+	deltas []infraDelta // Exported only after the commit.
 }
 
 func (p *postgresStore) transact(ctx context.Context, fn func(*meterTx) error) error {
 	tx, err := p.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err == nil {
 		defer tx.Rollback()
-		err = fn(&meterTx{Tx: tx, ctx: ctx, ledger: newLedger(p.bucketPct)})
+		t := &meterTx{Tx: tx, ctx: ctx, ledger: newLedger(p.bucketPct)}
+		err = fn(t)
 		if err == nil {
 			err = tx.Commit()
+		}
+		if err == nil {
+			p.infra.add(t.deltas...)
 		}
 	}
 	if err == nil {
@@ -618,6 +624,8 @@ func (t *meterTx) saveEvents() error {
 	// Only newly inserted events contribute to the maximum. A duplicate
 	// event carrying different CPU data must leave the rollup unchanged.
 	cpu := make(map[string]uint64)
+	fresh := make(map[string]infraUsageRollup)
+	hasTenant := make(map[string]bool)
 	for _, id := range slices.Sorted(maps.Keys(t.events)) {
 		event := t.events[id]
 		data, err := proto.Marshal(event)
@@ -634,8 +642,19 @@ func (t *meterTx) saveEvents() error {
 			return err
 		}
 		if infra := event.GetInfra(); n != 0 && infra != nil {
-			key := url.QueryEscape(event.ActorUid) + ":" + url.QueryEscape(event.ActivationId)
-			cpu[key] = max(cpu[key], infra.CpuMs)
+			key, legacy, tenanted := activationKey(event)
+			if !tenanted {
+				cpu[legacy] = max(cpu[legacy], infra.CpuMs)
+			}
+			fresh[key] = fresh[key].merge(infraRollup(infra))
+			hasTenant[key] = tenanted
+		}
+	}
+	// Reconcile mesh_meter_infra_usage against any locked legacy CPU row before
+	// advancing mesh_meter_infra_cpu so rolling upgrades never double-count CPU.
+	for _, key := range slices.Sorted(maps.Keys(fresh)) {
+		if err := t.saveInfraUsage(key, hasTenant[key], fresh[key]); err != nil {
+			return err
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(cpu)) {
@@ -649,6 +668,45 @@ func (t *meterTx) saveEvents() error {
 	return nil
 }
 
+// saveInfraUsage reads the locked row first, because the exported counters need
+// the difference from the last committed values.
+func (t *meterTx) saveInfraUsage(key string, hasTenant bool, rollup infraUsageRollup) error {
+	if _, err := t.ExecContext(t.ctx, `INSERT INTO mesh_meter_infra_usage(activation_key)
+            VALUES ($1) ON CONFLICT DO NOTHING`, key); err != nil {
+		return err
+	}
+	var prev infraUsageRollup
+	if err := t.QueryRowContext(t.ctx, `SELECT max_cpu_ms,max_memory_mib_sec,max_wall_sec,max_egress_bytes,
+            max_memory_peak_mib,snapshot_wall_sec,last_snapshot_mib,pool_class
+            FROM mesh_meter_infra_usage WHERE activation_key=$1 FOR UPDATE`, key).Scan(
+		&prev.MaxCPUMs, &prev.MaxMemoryMiBSec, &prev.MaxWallSec, &prev.MaxEgressBytes,
+		&prev.MaxMemoryPeakMiB, &prev.SnapshotWallSec, &prev.LastSnapshotMiB, &prev.PoolClass); err != nil {
+		return err
+	}
+	if !hasTenant {
+		// Reconcile against the legacy unqualified CPU row under FOR UPDATE so
+		// an older replica advancing mesh_meter_infra_cpu during rollout never
+		// causes this replica to recount CPU. Tenant-qualified keys stay isolated.
+		var legacyCPU uint64
+		err := t.QueryRowContext(t.ctx, `SELECT max_cpu_ms FROM mesh_meter_infra_cpu
+            WHERE activation_key=$1 FOR UPDATE`, key).Scan(&legacyCPU)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		prev.MaxCPUMs = max(prev.MaxCPUMs, legacyCPU)
+	}
+	next := prev.merge(rollup)
+	if _, err := t.ExecContext(t.ctx, `UPDATE mesh_meter_infra_usage SET max_cpu_ms=$2,max_memory_mib_sec=$3,
+            max_wall_sec=$4,max_egress_bytes=$5,max_memory_peak_mib=$6,snapshot_wall_sec=$7,last_snapshot_mib=$8,pool_class=$9
+            WHERE activation_key=$1`, key,
+		decimal(next.MaxCPUMs), decimal(next.MaxMemoryMiBSec), decimal(next.MaxWallSec), decimal(next.MaxEgressBytes),
+		decimal(next.MaxMemoryPeakMiB), decimal(next.SnapshotWallSec), decimal(next.LastSnapshotMiB), next.PoolClass); err != nil {
+		return err
+	}
+	t.deltas = append(t.deltas, infraDelta{prev, next})
+	return nil
+}
+
 func (p *postgresStore) snapshotAt(ctx context.Context, now time.Time) (snapshot, error) {
 	if err := p.sweep(ctx, now); err != nil {
 		return snapshot{}, err
@@ -656,12 +714,14 @@ func (p *postgresStore) snapshotAt(ctx context.Context, now time.Time) (snapshot
 	out := snapshot{
 		Balances: map[string]json.Number{}, TotalDebited: map[string]uint64{},
 		JTISpent: map[string]uint64{}, InfraCPU: map[string]uint64{}, UsageEventIDs: []string{},
+		InfraUsage: map[string]infraUsageRollup{},
 	}
 	err := p.transact(ctx, func(t *meterTx) error {
 		// One statement gives every projection the same MVCC snapshot.
 		rows, err := t.QueryContext(t.ctx, `SELECT 'account',path||'|'||unit_kind,(funded-used)::text,spent FROM mesh_meter_accounts
             UNION ALL SELECT 'claim',CASE WHEN count(*) OVER (PARTITION BY jti)>1 THEN jti||'|'||unit_kind ELSE jti END,'',spent FROM mesh_meter_limits
             UNION ALL SELECT 'cpu',activation_key,'',max_cpu_ms FROM mesh_meter_infra_cpu
+            UNION ALL SELECT 'usage',activation_key,row_to_json(u)::text,0 FROM mesh_meter_infra_usage u
             UNION ALL SELECT 'event',usage_event_id,'',0 FROM mesh_meter_usage_events
             UNION ALL SELECT 'active','','',count(*) FROM mesh_meter_reservations WHERE NOT final`)
 		if err != nil {
@@ -669,19 +729,27 @@ func (p *postgresStore) snapshotAt(ctx context.Context, now time.Time) (snapshot
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var kind, key, balance string
+			var kind, key, text string
 			var value uint64
-			if err := rows.Scan(&kind, &key, &balance, &value); err != nil {
+			if err := rows.Scan(&kind, &key, &text, &value); err != nil {
 				return err
 			}
 			switch kind {
 			case "account":
-				out.Balances[key] = json.Number(balance)
+				out.Balances[key] = json.Number(text)
 				out.TotalDebited[key] = value
 			case "claim":
 				out.JTISpent[key] = value
 			case "cpu":
-				out.InfraCPU[key] = value
+				out.InfraCPU[key] = max(out.InfraCPU[key], value)
+			case "usage":
+				var rollup infraUsageRollup
+				if err := json.Unmarshal([]byte(text), &rollup); err != nil {
+					return err
+				}
+				out.InfraUsage[key] = rollup
+				legacy := stripTenant(key)
+				out.InfraCPU[legacy] = max(out.InfraCPU[legacy], rollup.MaxCPUMs)
 			case "event":
 				out.UsageEventIDs = append(out.UsageEventIDs, key)
 			case "active":

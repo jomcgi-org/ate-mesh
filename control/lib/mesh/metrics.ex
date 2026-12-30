@@ -298,8 +298,10 @@ defmodule Mesh.Metrics do
   @usage_fields %{
     "turn" => ~w(turns actions peer_msgs wakes duration_ms)a,
     "tokens" => ~w(input_tokens cached_tokens output_tokens reasoning_tokens)a,
-    "infra" => ~w(wall_sec cpu_ms memory_mib_sec snapshot_mib egress_bytes)a
+    "infra" => ~w(wall_sec cpu_ms memory_mib_sec snapshot_mib egress_bytes memory_peak_mib)a
   }
+
+  @max_otlp_int64 9_223_372_036_854_775_807
 
   @doc "Build an OTLP JSON log record from numeric usage fields only."
   @spec otel_envelope(atom() | String.t(), map()) :: map()
@@ -312,7 +314,7 @@ defmodule Mesh.Metrics do
           name = Atom.to_string(key),
           value = Map.get(attrs, key, attrs[name]),
           is_integer(value) and value >= 0,
-          do: %{key: name, value: %{intValue: Integer.to_string(value)}}
+          do: %{key: name, value: %{intValue: Integer.to_string(min(value, @max_otlp_int64))}}
 
     %{
       timeUnixNano: Integer.to_string(System.system_time(:nanosecond)),

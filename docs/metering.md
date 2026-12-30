@@ -138,3 +138,20 @@ The response returns `charge_token`, `jti`, and `expires_at` (Unix seconds). `tt
 3. Leave `extensions.meter.outbox.persistent=true` so each broker replica keeps its pre-dispatch journal on a dedicated PVC.
 
 `meter-adapter` creates its ledger schema automatically at startup. Under Docker Compose ([examples/docker-compose.yml](../examples/docker-compose.yml)), PostgreSQL and the broker journal live in separate named volumes (`docker compose -f examples/docker-compose.yml down` stops containers without deleting them).
+
+## Observing infrastructure usage
+
+Runtime adapters report `InfraUsage` events with cumulative counters for each activation. `meter-adapter` keeps the maximum of each counter and the snapshot size at the latest `wall_sec`. This usage is for observation only: it has no price and debits no account.
+
+Set `--metrics-listen` to export counters, and list the pool classes that can become labels in `--infra-pool-classes`:
+
+| Metric | Unit |
+| --- | --- |
+| `mesh_meter_infra_cpu_ms_total` | CPU milliseconds |
+| `mesh_meter_infra_memory_mib_seconds_total` | MiB seconds of working set memory |
+| `mesh_meter_infra_wall_seconds_total` | Wall clock seconds |
+| `mesh_meter_infra_egress_bytes_total` | Egress bytes |
+
+`pool_class` is the only label (`MESH-11`). A class that is not on the list counts as `unknown`, and an event without a class counts as `unspecified`. Every series starts at `0`.
+
+Each adapter process counts only the usage that it committed since its start, and a replayed event adds nothing. Sum `rate()` or `increase()` over all replicas. After an upgrade from a ledger without these rollups, the first event of a running activation adds its earlier memory, wall clock and egress usage once.

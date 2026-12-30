@@ -75,9 +75,32 @@ CREATE TABLE IF NOT EXISTS mesh_meter_infra_cpu (
     max_cpu_ms NUMERIC(20,0) NOT NULL
 );
 
+-- Raw observations of each activation. They never debit an account.
+CREATE TABLE IF NOT EXISTS mesh_meter_infra_usage (
+    activation_key TEXT PRIMARY KEY,
+    max_cpu_ms NUMERIC(20,0) NOT NULL DEFAULT 0,
+    max_memory_mib_sec NUMERIC(20,0) NOT NULL DEFAULT 0,
+    max_wall_sec NUMERIC(20,0) NOT NULL DEFAULT 0,
+    max_egress_bytes NUMERIC(20,0) NOT NULL DEFAULT 0,
+    max_memory_peak_mib NUMERIC(20,0) NOT NULL DEFAULT 0,
+    -- The snapshot size can shrink. It belongs to this wall clock reading.
+    snapshot_wall_sec NUMERIC(20,0) NOT NULL DEFAULT 0,
+    last_snapshot_mib NUMERIC(20,0) NOT NULL DEFAULT 0,
+    pool_class TEXT NOT NULL DEFAULT ''
+);
+
 ALTER TABLE mesh_meter_reservations
     ADD COLUMN IF NOT EXISTS held NUMERIC(20,0),
     ADD COLUMN IF NOT EXISTS amounts_json TEXT NOT NULL DEFAULT '{}',
     ADD COLUMN IF NOT EXISTS attempt_epoch NUMERIC(20,0) NOT NULL DEFAULT 1,
     ADD COLUMN IF NOT EXISTS expired BOOLEAN NOT NULL DEFAULT FALSE,
     ADD COLUMN IF NOT EXISTS last_hash BYTEA;
+
+-- Existing ledgers keep their CPU maxima, so the next event of an activation
+-- does not count its earlier CPU time again. The other counters start at zero.
+-- Keep this last: it holds row locks, and ALTER TABLE waits for settlements.
+INSERT INTO mesh_meter_infra_usage (activation_key, max_cpu_ms)
+SELECT activation_key, max_cpu_ms FROM mesh_meter_infra_cpu
+ORDER BY activation_key COLLATE "C"
+ON CONFLICT (activation_key) DO UPDATE
+SET max_cpu_ms = GREATEST(mesh_meter_infra_usage.max_cpu_ms, EXCLUDED.max_cpu_ms);

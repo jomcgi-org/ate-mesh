@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -210,7 +211,13 @@ func main() {
 	seed := flag.String("seed-fixture", "", "seed accounts from JSON without enabling test mode")
 	dsn := flag.String("postgres-dsn", "", "PostgreSQL DSN (empty uses the in-memory ledger)")
 	testAdmin := flag.Bool("test-admin", false, "enable the test admin API for in-memory fixtures only")
+	metricsListen := flag.String("metrics-listen", "", "TCP address of the plaintext HTTP server for /metrics and /healthz (empty disables it)")
+	poolClasses := flag.String("infra-pool-classes", "", "comma-separated pool classes that can be metric labels (others count as unknown)")
 	flag.Parse()
+	pools, err := parsePoolClasses(*poolClasses)
+	if err != nil {
+		log.Fatalf("invalid --infra-pool-classes: %v", err)
+	}
 	if *authToken == "" {
 		*authToken = os.Getenv("MESH_ADAPTER_AUTH_TOKEN")
 	}
@@ -238,6 +245,15 @@ func main() {
 		log.Fatal(err)
 	}
 	meshv1.RegisterMeterServiceServer(rpc, s)
+	var web net.Listener
+	var infra *infraMetrics
+	if *metricsListen != "" {
+		if web, err = net.Listen("tcp", *metricsListen); err != nil {
+			log.Fatalf("listen on --metrics-listen: %v", err)
+		}
+		infra = newInfraMetrics(pools)
+		s.exportInfra(infra)
+	}
 	admin, err := listenAdmin(*adminListen, *path, *testAdmin, liveBackend)
 	if err != nil {
 		log.Fatal(err)
@@ -250,29 +266,55 @@ func main() {
 	if admin != nil {
 		fmt.Printf("ADMIN %s\n", admin.Addr())
 	}
-	if p, ok := s.store.(*postgresStore); ok {
-		err = servePostgres(rpc, listener, p)
-	} else {
+	if web != nil {
+		fmt.Printf("METRICS %s\n", web.Addr())
+	}
+	p, _ := s.store.(*postgresStore)
+	if p == nil && web == nil {
 		err = rpc.Serve(listener)
+	} else {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err = serve(ctx, rpc, listener, p, web, infra)
+		stop()
 	}
 	if err != nil {
 		log.Fatal(err)
 	}
 }
 
-func servePostgres(rpc *grpc.Server, listener net.Listener, p *postgresStore) error {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+// serve runs until ctx ends or a server fails, and then drains both servers.
+// The store p and the metrics listener web are optional.
+func serve(ctx context.Context, rpc *grpc.Server, listener net.Listener, p *postgresStore, web net.Listener, infra *infraMetrics) error {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
 	var workers sync.WaitGroup
-	workers.Go(func() { p.runSweeper(ctx, time.Second) })
+	if p != nil {
+		workers.Go(func() { p.runSweeper(ctx, time.Second) })
+	}
 	workers.Go(func() {
 		<-ctx.Done()
 		rpc.GracefulStop()
 	})
+	// The metrics stay available while the gRPC server drains. Their failure
+	// stops the adapter.
+	webCtx, stopWeb := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopWeb()
+	webDone := make(chan error, 1)
+	if web == nil {
+		webDone <- nil
+	} else {
+		go func() {
+			webDone <- serveHTTP(webCtx, web, infra.handler())
+			stop()
+		}()
+	}
 	err := rpc.Serve(listener)
 	stop()
 	workers.Wait()
-	if closeErr := p.db.Close(); err == nil {
-		return closeErr
+	stopWeb()
+	err = errors.Join(err, <-webDone)
+	if p != nil {
+		err = errors.Join(err, p.db.Close())
 	}
 	return err
 }

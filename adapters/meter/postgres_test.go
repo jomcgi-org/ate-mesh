@@ -375,7 +375,8 @@ func TestPostgresRestart(t *testing.T) {
 		TotalDebited:    map[string]uint64{rootKey: 35, childKey: 35},
 		JTISpent:        map[string]uint64{"token": 35},
 		UsageEventCount: 2, UsageEventIDs: []string{"first", "late"},
-		InfraCPU: map[string]uint64{"actor:activation": 50},
+		InfraCPU:   map[string]uint64{"actor:activation": 50},
+		InfraUsage: map[string]infraUsageRollup{"actor:activation": {MaxCPUMs: 50}},
 	}
 	if got := s.reconcile(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("after recovery: %+v, want %+v", got, want)

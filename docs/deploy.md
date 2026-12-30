@@ -206,6 +206,17 @@ Idle pools report `0`, so an autoscaler always finds the series. The labels neve
 
 **Compute samples.** `--meter-endpoint` sends the JSON samples on stdin to a TLS meter with the bearer token in `MESH_METER_AUTH_TOKEN`. `--meter-tls-ca` and `--meter-tls-server-name` verify the meter.
 
+### Meter adapter
+
+`meter-adapter` can export the raw infrastructure usage of its ledger to Prometheus. See [Observing infrastructure usage](metering.md#observing-infrastructure-usage) for the metrics.
+
+| Flag | Purpose |
+| --- | --- |
+| `--metrics-listen` | Address of an HTTP server for `/metrics` and `/healthz`, for example `0.0.0.0:9090`. The default is empty, which disables it. |
+| `--infra-pool-classes` | Comma-separated pool classes that can be a `pool_class` label, for example `small,large`. Do not add spaces. The names `unknown` and `unspecified` are reserved. |
+
+The metrics listener has no TLS or authentication: permit only the metrics scraper and the kubelet to reach it.
+
 ### Per-pod projected tokens for meter holders
 
 When the meter binds each reservation to a single broker pod, set `adapters.meter.projectedTokenAudience` (for example, `session-mesh-meter`). Kubernetes projects a distinct, short-lived ServiceAccount token into each replica at `/var/run/secrets/mesh-meter/token` and rotates it before expiry.
