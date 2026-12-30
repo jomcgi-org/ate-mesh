@@ -7,9 +7,6 @@ erl_crash.dump
 # Rust
 /envoy-module/target/
 
-# Generated from proto/mesh/v1/*.proto
-/proto/mesh/v1/*.pb.go
-
 # Python
 __pycache__/
 .pytest_cache/
