@@ -37,6 +37,7 @@ func TestVerifyServiceCaller(t *testing.T) {
 	review := func(audience, username string, extra map[string][]string) map[string]any {
 		return map[string]any{"authenticated": true, "audiences": []string{audience}, "user": user{"username": username, "extra": extra}}
 	}
+	const nodeName = "authentication.kubernetes.io/node-name"
 	const web = "system:serviceaccount:apps:web"
 	pod := map[string][]string{podName: {"web-1"}, podUID: {"pod-uid"}}
 	with := func(status map[string]any, name string, value any) map[string]any {
@@ -97,6 +98,7 @@ func TestVerifyServiceCaller(t *testing.T) {
 		"other ServiceAccount": {valid, 201, review("mesh-service", "system:serviceaccount:default:web", pod), codes.Unauthenticated},
 		"a user":               {valid, 201, review("mesh-service", "apps:web", pod), codes.Unauthenticated},
 		"no pod":               {valid, 201, review("mesh-service", web, nil), codes.Unauthenticated},
+		"two nodes":            {valid, 201, review("mesh-service", web, map[string][]string{podName: {"web-1"}, nodeName: {"n1", "n2"}}), codes.Unauthenticated},
 		"token with space":     {"a b.c", 201, nil, codes.Unauthenticated},
 		"API refuses":          {valid, 403, nil, codes.Unavailable},
 	} {
@@ -115,6 +117,14 @@ func TestVerifyServiceCaller(t *testing.T) {
 				t.Fatalf("unexpected principal %v", p)
 			}
 		})
+	}
+
+	// Only a token of a pod on a node names the node.
+	for node, extra := range map[string]map[string][]string{"": pod, "n1": {podName: {"web-1"}, nodeName: {"n1"}}} {
+		reply.code, reply.status = 201, review("mesh-service", web, extra)
+		if caller, err := verifier.VerifyService(t.Context(), valid); err != nil || caller.nodeName != node {
+			t.Errorf("got node %q, %v; want %q", caller.nodeName, err, node)
+		}
 	}
 
 	// A service credential must not hide that the actor keys are missing.

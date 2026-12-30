@@ -248,13 +248,13 @@ func TestDialMeterRequiresValidTLSCA(t *testing.T) {
 	if err := os.WriteFile(badCA, []byte("not-a-cert"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := dialMeter("meter.example:4317", badCA, "meter.example"); err == nil {
+	if _, err := dialMeter(meterOptions{endpoint: "meter.example:4317", caFile: badCA, serverName: "meter.example"}); err == nil {
 		t.Fatal("accepted invalid CA bundle")
 	}
-	if _, err := dialMeter("meter.example:4317", filepath.Join(t.TempDir(), "missing.pem"), "meter.example"); err == nil {
+	if _, err := dialMeter(meterOptions{endpoint: "meter.example:4317", caFile: filepath.Join(t.TempDir(), "missing.pem"), serverName: "meter.example"}); err == nil {
 		t.Fatal("accepted missing CA file")
 	}
-	conn, err := dialMeter("meter.example:4317", "", "meter.example")
+	conn, err := dialMeter(meterOptions{endpoint: "meter.example:4317", serverName: "meter.example"})
 	if err != nil {
 		t.Fatalf("expected TLS client creation to succeed: %v", err)
 	}

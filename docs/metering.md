@@ -143,7 +143,25 @@ The response returns `charge_token`, `jti`, and `expires_at` (Unix seconds). `tt
 
 Runtime adapters report `InfraUsage` events with cumulative counters for each activation. `meter-adapter` keeps the maximum of each counter and the snapshot size at the latest `wall_sec`. This usage is for observation only: it has no price and debits no account.
 
-Set `--metrics-listen` to export counters, and list the pool classes that can become labels in `--infra-pool-classes`:
+The Substrate adapter can measure this usage from the host cgroups of each gVisor sandbox. See [Collect sandbox CPU and memory](deploy.md#collect-sandbox-cpu-and-memory) for the setup.
+
+| `InfraUsage` field | Source with the cgroup collector |
+| --- | --- |
+| `cpu_ms` | `usage_usec` of `cpu.stat`, cumulative since the start of the sandbox. |
+| `memory_mib_sec` | Estimate: the sum of each working set reading times the seconds since the previous reading. The working set is `memory.current` minus `inactive_file` of `memory.stat`, and never below zero. A peak between two readings is not in it. A reading without these files adds only CPU time and `wall_sec`. |
+| `wall_sec` | Seconds between the first and the last reading. |
+| `memory_peak_mib` | `memory.peak`: the highest total memory of the sandbox, with page cache, rounded up to a full MiB. The field is absent when the kernel has no numeric `memory.peak`, and `0` is a measured value. |
+| `pool_class` | WorkerPool of the worker that runs the activation (`WorkerAssignment.worker_pool`). Without it, the WorkerPool of the atespace in `--pool-map`, or else the zone. |
+
+The events have the subjects tenant, atespace and zone. They have no session or user, because the host cannot know them.
+
+These rules make the values low rather than wrong:
+
+- The adapter binds a cgroup leaf to an activation once, while the actor runs in the same pod on the node of the collector. Usage of a suspended activation never counts for the next one. A sandbox that starts and ends between two scans is not measured.
+- One reading adds at most 60 seconds, so an outage of the collector does not count the last memory value for longer.
+- After a restart of the adapter, `memory_mib_sec` and `wall_sec` of a running activation start again from zero. The meter keeps the previous maximum, so they increase again only above it. `cpu_ms` is not affected.
+
+Set `--metrics-listen` on `meter-adapter` to export counters, and list the pool classes that can become labels in `--infra-pool-classes`:
 
 | Metric | Unit |
 | --- | --- |

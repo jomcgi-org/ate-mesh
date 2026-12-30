@@ -66,7 +66,11 @@ enum ActorState {
 }
 
 message WorkerAssignment {
+  // Name of the WorkerPool of the worker that runs the actor.
+  string worker_pool = 2;
   string worker_pod_uid = 4;
+  // Kubernetes node of the worker pod.
+  string node_name = 7;
   int64 worker_epoch = 8;
   // Since v1.1.0. Empty until the actor is RUNNING.
   string actor_activation_uid = 11;
@@ -75,6 +79,8 @@ message WorkerAssignment {
 message ActorStatus {
   ActorState state = 1;
   WorkerAssignment worker_assignment = 2;
+  // Node of the worker, or of the local snapshot of a suspended actor.
+  string assigned_node = 5;
   int32 last_assigned_generation = 7;
 }
 

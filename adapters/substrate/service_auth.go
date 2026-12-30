@@ -27,6 +27,7 @@ type serviceCaller struct {
 	serviceAccount string
 	podName        string
 	podUID         string
+	nodeName       string // empty when the token has no node claim
 	expiry         time.Time
 }
 
@@ -51,17 +52,17 @@ type kubeServiceVerifier struct{ cfg kubeServiceVerifierConfig }
 func newKubeServiceVerifier(cfg kubeServiceVerifierConfig) (*kubeServiceVerifier, error) {
 	u, err := url.Parse(cfg.url)
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
-		return nil, errors.New("--service-callers requires an https --kube-tokenreview-url")
+		return nil, errors.New("TokenReview requires an https --kube-tokenreview-url")
 	}
 	if cfg.audience == "" {
-		return nil, errors.New("--service-callers requires --service-token-audience")
+		return nil, errors.New("TokenReview requires a token audience")
 	}
 	if len(cfg.allowed) == 0 {
-		return nil, errors.New("--service-callers must not be empty")
+		return nil, errors.New("TokenReview requires at least one allowed ServiceAccount")
 	}
 	if cfg.client == nil {
 		if cfg.caFile == "" || cfg.bearerFile == "" {
-			return nil, errors.New("--service-callers requires --kube-ca and --kube-bearer-file")
+			return nil, errors.New("TokenReview requires --kube-ca and --kube-bearer-file")
 		}
 		pem, err := os.ReadFile(cfg.caFile)
 		if err != nil {
@@ -158,11 +159,19 @@ func (v *kubeServiceVerifier) VerifyService(ctx context.Context, raw string) (se
 	if uids := review.Status.User.Extra["authentication.kubernetes.io/pod-uid"]; len(uids) == 1 && validID(uids[0]) {
 		podUID = uids[0]
 	}
+	nodeName := ""
+	if nodes, ok := review.Status.User.Extra["authentication.kubernetes.io/node-name"]; ok {
+		// A claim that cannot be read must not look like a token without one.
+		if len(nodes) != 1 || !validID(nodes[0]) {
+			return serviceCaller{}, invalid
+		}
+		nodeName = nodes[0]
+	}
 	expiry, ok := reviewedExpiry(raw)
 	if !ok || !v.cfg.now().Before(expiry) {
 		return serviceCaller{}, invalid
 	}
-	return serviceCaller{namespace: ns, serviceAccount: sa, podName: pods[0], podUID: podUID, expiry: expiry}, nil
+	return serviceCaller{namespace: ns, serviceAccount: sa, podName: pods[0], podUID: podUID, nodeName: nodeName, expiry: expiry}, nil
 }
 
 // reviewedExpiry reads exp from a token that TokenReview accepted, because the

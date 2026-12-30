@@ -36,7 +36,7 @@ func dialATE(opts ateClientOptions) (*grpc.ClientConn, error) {
 	if opts.tokenFile != "" && opts.token != "" {
 		return nil, errors.New("set only one of --ate-api-token-file and --ate-api-token-env")
 	}
-	files := &clientTLSFiles{opts: opts}
+	files := &clientTLSFiles{name: "ATE", opts: opts}
 	config, err := files.load()
 	if err != nil {
 		return nil, err
@@ -84,29 +84,32 @@ func readTokenFile(path string) (string, error) {
 	return token, nil
 }
 
-// clientTLSFiles builds the TLS configuration of a connection to ATE.
+// clientTLSFiles builds the TLS configuration of a connection to ATE, the meter
+// or the compute ingest. It uses only the TLS fields of opts.
 type clientTLSFiles struct {
-	opts ateClientOptions
-	mu   sync.Mutex
-	last *tls.Config
+	name       string // the server, for messages
+	opts       ateClientOptions
+	minVersion uint16 // zero means TLS 1.2
+	mu         sync.Mutex
+	last       *tls.Config
 }
 
 func (f *clientTLSFiles) load() (*tls.Config, error) {
-	config := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: f.opts.serverName}
+	config := &tls.Config{MinVersion: max(f.minVersion, tls.VersionTLS12), ServerName: f.opts.serverName}
 	if f.opts.caFile != "" {
 		pem, err := os.ReadFile(f.opts.caFile)
 		if err != nil {
-			return nil, fmt.Errorf("read --ate-api-ca-file: %w", err)
+			return nil, fmt.Errorf("read the CA bundle of the %s server: %w", f.name, err)
 		}
 		config.RootCAs = x509.NewCertPool()
 		if !config.RootCAs.AppendCertsFromPEM(pem) {
-			return nil, errors.New("no CA certificates in --ate-api-ca-file")
+			return nil, fmt.Errorf("no CA certificates in the CA bundle of the %s server", f.name)
 		}
 	}
 	if f.opts.certFile != "" {
 		cert, err := tls.LoadX509KeyPair(f.opts.certFile, f.opts.keyFile)
 		if err != nil {
-			return nil, fmt.Errorf("load the ATE client certificate: %w", err)
+			return nil, fmt.Errorf("load the %s client certificate: %w", f.name, err)
 		}
 		config.Certificates = []tls.Certificate{cert}
 	}
@@ -123,7 +126,7 @@ func (f *clientTLSFiles) current() *tls.Config {
 	if err == nil {
 		return config
 	}
-	log.Printf("ATE TLS reload failed; keeping the previous files: %v", err)
+	log.Printf("%s TLS reload failed; keeping the previous files: %v", f.name, err)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.last

@@ -1832,6 +1832,7 @@ func TestATEConfig(t *testing.T) {
 		"negative demand TTL":  func(c *ateConfig) { c.WakeDemandTTL = -time.Second },
 		"negative grace":       func(c *ateConfig) { c.WakeHandoffGrace = -time.Second },
 		"metric name":          func(c *ateConfig) { c.WakeDemandMetric = "wake-demand" },
+		"reserved metric":      func(c *ateConfig) { c.WakeDemandMetric = computeSamplesMetric },
 		"pool without a zone":  func(c *ateConfig) { c.PoolMap = map[string]poolRef{"other": webPool} },
 		"pool name":            func(c *ateConfig) { c.PoolMap = map[string]poolRef{"dev": {"apps", ""}} },
 	} {

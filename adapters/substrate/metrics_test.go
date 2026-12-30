@@ -170,8 +170,9 @@ func TestMetricName(t *testing.T) {
 	for name, ok := range map[string]bool{
 		defaultWakeDemandMetric: true, "factory_worker_pool_demand": true, "_a:b9": true, ":a": true,
 		"": false, "9a": false, "a-b": false, "a b": false, "a\n": false, "a{x=\"1\"}": false, "é": false,
+		computeSamplesMetric: false, // a second family with this name would make /metrics invalid
 	} {
-		if metricName.MatchString(name) != ok {
+		if (validateDemandMetric(name) == nil) != ok {
 			t.Errorf("metric name %q: want valid=%t", name, ok)
 		}
 	}

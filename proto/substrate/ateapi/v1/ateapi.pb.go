@@ -293,9 +293,13 @@ func (x *ObjectRef) GetName() string {
 }
 
 type WorkerAssignment struct {
-	state        protoimpl.MessageState `protogen:"open.v1"`
-	WorkerPodUid string                 `protobuf:"bytes,4,opt,name=worker_pod_uid,json=workerPodUid,proto3" json:"worker_pod_uid,omitempty"`
-	WorkerEpoch  int64                  `protobuf:"varint,8,opt,name=worker_epoch,json=workerEpoch,proto3" json:"worker_epoch,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Name of the WorkerPool of the worker that runs the actor.
+	WorkerPool   string `protobuf:"bytes,2,opt,name=worker_pool,json=workerPool,proto3" json:"worker_pool,omitempty"`
+	WorkerPodUid string `protobuf:"bytes,4,opt,name=worker_pod_uid,json=workerPodUid,proto3" json:"worker_pod_uid,omitempty"`
+	// Kubernetes node of the worker pod.
+	NodeName    string `protobuf:"bytes,7,opt,name=node_name,json=nodeName,proto3" json:"node_name,omitempty"`
+	WorkerEpoch int64  `protobuf:"varint,8,opt,name=worker_epoch,json=workerEpoch,proto3" json:"worker_epoch,omitempty"`
 	// Since v1.1.0. Empty until the actor is RUNNING.
 	ActorActivationUid string `protobuf:"bytes,11,opt,name=actor_activation_uid,json=actorActivationUid,proto3" json:"actor_activation_uid,omitempty"`
 	unknownFields      protoimpl.UnknownFields
@@ -332,9 +336,23 @@ func (*WorkerAssignment) Descriptor() ([]byte, []int) {
 	return file_substrate_ateapi_v1_ateapi_proto_rawDescGZIP(), []int{2}
 }
 
+func (x *WorkerAssignment) GetWorkerPool() string {
+	if x != nil {
+		return x.WorkerPool
+	}
+	return ""
+}
+
 func (x *WorkerAssignment) GetWorkerPodUid() string {
 	if x != nil {
 		return x.WorkerPodUid
+	}
+	return ""
+}
+
+func (x *WorkerAssignment) GetNodeName() string {
+	if x != nil {
+		return x.NodeName
 	}
 	return ""
 }
@@ -354,10 +372,12 @@ func (x *WorkerAssignment) GetActorActivationUid() string {
 }
 
 type ActorStatus struct {
-	state                  protoimpl.MessageState `protogen:"open.v1"`
-	State                  ActorState             `protobuf:"varint,1,opt,name=state,proto3,enum=substrate.ateapi.v1.ActorState" json:"state,omitempty"`
-	WorkerAssignment       *WorkerAssignment      `protobuf:"bytes,2,opt,name=worker_assignment,json=workerAssignment,proto3" json:"worker_assignment,omitempty"`
-	LastAssignedGeneration int32                  `protobuf:"varint,7,opt,name=last_assigned_generation,json=lastAssignedGeneration,proto3" json:"last_assigned_generation,omitempty"`
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	State            ActorState             `protobuf:"varint,1,opt,name=state,proto3,enum=substrate.ateapi.v1.ActorState" json:"state,omitempty"`
+	WorkerAssignment *WorkerAssignment      `protobuf:"bytes,2,opt,name=worker_assignment,json=workerAssignment,proto3" json:"worker_assignment,omitempty"`
+	// Node of the worker, or of the local snapshot of a suspended actor.
+	AssignedNode           string `protobuf:"bytes,5,opt,name=assigned_node,json=assignedNode,proto3" json:"assigned_node,omitempty"`
+	LastAssignedGeneration int32  `protobuf:"varint,7,opt,name=last_assigned_generation,json=lastAssignedGeneration,proto3" json:"last_assigned_generation,omitempty"`
 	unknownFields          protoimpl.UnknownFields
 	sizeCache              protoimpl.SizeCache
 }
@@ -404,6 +424,13 @@ func (x *ActorStatus) GetWorkerAssignment() *WorkerAssignment {
 		return x.WorkerAssignment
 	}
 	return nil
+}
+
+func (x *ActorStatus) GetAssignedNode() string {
+	if x != nil {
+		return x.AssignedNode
+	}
+	return ""
 }
 
 func (x *ActorStatus) GetLastAssignedGeneration() int32 {
@@ -1903,14 +1930,18 @@ const file_substrate_ateapi_v1_ateapi_proto_rawDesc = "" +
 	"updateTime\";\n" +
 	"\tObjectRef\x12\x1a\n" +
 	"\batespace\x18\x01 \x01(\tR\batespace\x12\x12\n" +
-	"\x04name\x18\x02 \x01(\tR\x04name\"\x8d\x01\n" +
-	"\x10WorkerAssignment\x12$\n" +
-	"\x0eworker_pod_uid\x18\x04 \x01(\tR\fworkerPodUid\x12!\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\"\xcb\x01\n" +
+	"\x10WorkerAssignment\x12\x1f\n" +
+	"\vworker_pool\x18\x02 \x01(\tR\n" +
+	"workerPool\x12$\n" +
+	"\x0eworker_pod_uid\x18\x04 \x01(\tR\fworkerPodUid\x12\x1b\n" +
+	"\tnode_name\x18\a \x01(\tR\bnodeName\x12!\n" +
 	"\fworker_epoch\x18\b \x01(\x03R\vworkerEpoch\x120\n" +
-	"\x14actor_activation_uid\x18\v \x01(\tR\x12actorActivationUid\"\xd2\x01\n" +
+	"\x14actor_activation_uid\x18\v \x01(\tR\x12actorActivationUid\"\xf7\x01\n" +
 	"\vActorStatus\x125\n" +
 	"\x05state\x18\x01 \x01(\x0e2\x1f.substrate.ateapi.v1.ActorStateR\x05state\x12R\n" +
-	"\x11worker_assignment\x18\x02 \x01(\v2%.substrate.ateapi.v1.WorkerAssignmentR\x10workerAssignment\x128\n" +
+	"\x11worker_assignment\x18\x02 \x01(\v2%.substrate.ateapi.v1.WorkerAssignmentR\x10workerAssignment\x12#\n" +
+	"\rassigned_node\x18\x05 \x01(\tR\fassignedNode\x128\n" +
 	"\x18last_assigned_generation\x18\a \x01(\x05R\x16lastAssignedGeneration\"\xcb\x01\n" +
 	"\x05Actor\x12A\n" +
 	"\bmetadata\x18\x01 \x01(\v2%.substrate.ateapi.v1.ResourceMetadataR\bmetadata\x12E\n" +

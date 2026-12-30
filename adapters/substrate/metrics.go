@@ -29,6 +29,17 @@ const (
 
 var metricName = regexp.MustCompile(`^[a-zA-Z_:][a-zA-Z0-9_:]*$`)
 
+// validateDemandMetric refuses a name that would make /metrics invalid.
+func validateDemandMetric(name string) error {
+	if !metricName.MatchString(name) {
+		return fmt.Errorf("%q is not a metric name", name)
+	}
+	if name == computeSamplesMetric {
+		return fmt.Errorf("%s is reserved for the compute ingest", name)
+	}
+	return nil
+}
+
 // poolRef names the WorkerPool that runs the actors of an atespace.
 type poolRef struct {
 	Namespace string `json:"namespace"`
@@ -187,25 +198,32 @@ func (d *wakeDemand) counts() map[poolRef]int {
 	return counts
 }
 
-func (d *wakeDemand) serveMetrics(w http.ResponseWriter, _ *http.Request) {
+// writeMetrics writes the gauge in the Prometheus text format.
+func (d *wakeDemand) writeMetrics(body *bytes.Buffer) {
 	counts := d.counts()
 	pools := slices.SortedFunc(maps.Keys(counts), func(a, b poolRef) int {
 		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Pool, b.Pool))
 	})
-	var body bytes.Buffer
-	fmt.Fprintf(&body, "# HELP %s Actors that wait for a worker of the pool, or got one a moment ago.\n", d.metric)
-	fmt.Fprintf(&body, "# TYPE %s gauge\n", d.metric)
+	fmt.Fprintf(body, "# HELP %s Actors that wait for a worker of the pool, or got one a moment ago.\n", d.metric)
+	fmt.Fprintf(body, "# TYPE %s gauge\n", d.metric)
 	for _, pool := range pools {
 		// validLabel makes these values safe without escapes.
-		fmt.Fprintf(&body, "%s{pool_namespace=\"%s\",pool=\"%s\",source=\"pending\"} %d\n", d.metric, pool.Namespace, pool.Pool, counts[pool])
+		fmt.Fprintf(body, "%s{pool_namespace=\"%s\",pool=\"%s\",source=\"pending\"} %d\n", d.metric, pool.Namespace, pool.Pool, counts[pool])
 	}
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	_, _ = w.Write(body.Bytes())
 }
 
-func (d *wakeDemand) handler() http.Handler {
+// handler serves the wake demand, and then the metrics of each other source.
+func (d *wakeDemand) handler(others ...func(*bytes.Buffer)) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /metrics", d.serveMetrics)
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
+		var body bytes.Buffer
+		d.writeMetrics(&body)
+		for _, write := range others {
+			write(&body)
+		}
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		_, _ = w.Write(body.Bytes())
+	})
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("ok\n"))
 	})
