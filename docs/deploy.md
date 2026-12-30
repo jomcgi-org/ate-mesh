@@ -36,7 +36,7 @@ curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:4000/he
 docker stop mesh
 ```
 
-To work without Docker, install Elixir 1.18, OTP 27 and `protoc`. Then run these commands from `control/`:
+To work without Docker, install Elixir 1.18, OTP 27 and `protoc` with its well-known protos (`libprotobuf-dev` on Debian). Then run these commands from `control/`:
 
 ```bash
 mix deps.get && mix test && mix escript.build

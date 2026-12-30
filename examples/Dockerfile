@@ -2,7 +2,7 @@
 # tools. Build from the repository root:
 #   docker build -f examples/Dockerfile --target kubernetes -t ate-mesh-kubernetes-adapter .
 FROM --platform=$BUILDPLATFORM golang:1.27-bookworm AS adapters
-RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler \
+RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev \
     && rm -rf /var/lib/apt/lists/*
 RUN go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12 \
     && go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2
@@ -39,7 +39,7 @@ COPY --from=adapters /bin/meter-adapter /
 ENTRYPOINT ["/meter-adapter"]
 
 FROM elixir:1.18.4-otp-27 AS control
-RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler curl \
+RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev curl \
     && rm -rf /var/lib/apt/lists/* \
     && mix local.hex --force && mix local.rebar --force
 WORKDIR /src/control

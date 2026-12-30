@@ -37,7 +37,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends protobuf-compiler postgresql-16
+          sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev postgresql-16
           go install "google.golang.org/protobuf/cmd/protoc-gen-go@${PROTOC_GEN_GO_VERSION}"
           go install "google.golang.org/grpc/cmd/protoc-gen-go-grpc@${PROTOC_GEN_GO_GRPC_VERSION}"
 
@@ -198,7 +198,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends protobuf-compiler postgresql-16
+          sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev postgresql-16
           go install "google.golang.org/protobuf/cmd/protoc-gen-go@${PROTOC_GEN_GO_VERSION}"
           go install "google.golang.org/grpc/cmd/protoc-gen-go-grpc@${PROTOC_GEN_GO_GRPC_VERSION}"
           curl -fsSL -o "${RUNNER_TEMP}/envoy" \

@@ -2,7 +2,7 @@
 #   docker build -t ate-mesh .
 # Both stages use Debian bookworm, because the release carries the ERTS of the first.
 FROM elixir:1.18.4-otp-27@sha256:a89eddfaaca9abc52bbc9025fc5220e23b082e7e2cacc8baaf5f39afb9b36941 AS build
-RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler \
+RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev \
     && rm -rf /var/lib/apt/lists/* \
     && mix local.hex --force && mix local.rebar --force
 ENV MIX_ENV=prod MIX_INCLUDE_ERTS=true
