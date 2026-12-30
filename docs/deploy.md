@@ -114,7 +114,7 @@ Configure each client under `adapters.runtime`, `adapters.provisioner`, or `adap
 
 - **Server TLS:** Set `endpoint` (`host:port`) and `tlsSecretName` (Secret containing `ca.crt`). The chart mounts it read-only and sets `MESH_*_TLS_CA_FILE`.
 - **Mutual TLS:** Pass `-tls-ca` to the adapter server, set `tlsMtls=true`, and include `tls.crt` and `tls.key` in the client Secret.
-- **Bearer auth:** Set `authSecretName` (key `authSecretKey`, default `token`) and pass the same token to the adapter via `MESH_ADAPTER_AUTH_TOKEN`. Live backends require this bearer even when mTLS is enabled.
+- **Bearer auth:** Set `authSecretName` (key `authSecretKey`, default `token`) and pass the same token to the adapter via `MESH_ADAPTER_AUTH_TOKEN`. The Kubernetes adapter requires this bearer even when mTLS is enabled. The Substrate adapter accepts mTLS, the bearer or both. Without mTLS, use the bearer only over TLS.
 
 ### Kubernetes adapter
 
@@ -138,7 +138,60 @@ The ServiceAccount needs `create` on `tokenreviews`, `get` and `list` on `pods`,
 
 ### Substrate adapter
 
-Set `-api-url`, `-router-base-url` and `-tenant-id`. If a private CA signed the certificate of the Substrate API, pass its PEM bundle in `-api-tls-ca`; the default is the system roots. `-api-token-env` names an optional variable with the API bearer token.
+`substrate-adapter` calls the gRPC control API of [Agent Substrate](https://github.com/kagent-dev/substrate) directly and verifies actor JWTs offline:
+
+```bash
+substrate-adapter --listen=0.0.0.0:50051 \
+  --tls-cert=/etc/adapter/tls.crt --tls-key=/etc/adapter/tls.key --tls-ca=/etc/adapter/ca.crt \
+  --tenant-id=t1 \
+  --zone-map='{"dev":"coder"}' \
+  --template-map='{"coder":{"atespace":"dev","name":"coder-base"}}' \
+  --ate-api-addr=dns:///api.ate-system.svc:443 \
+  --ate-api-ca-file=/run/ate/ca.crt \
+  --ate-api-tls-cert=/run/ate/credential-bundle.pem --ate-api-tls-key=/run/ate/credential-bundle.pem \
+  --router-base-url=https://atenet-router.ate-system.svc \
+  --jwt-issuer=https://idp.ate-system.svc --jwt-audience=mesh \
+  --jwt-ca-file=/run/ate/ca.crt
+```
+
+Without a live setting, the adapter serves the example fixture. One live flag or environment variable selects the live backend, which then requires `--ate-api-addr`, `--router-base-url`, `--tenant-id`, `--zone-map`, `--jwt-issuer` and `--jwt-audience`.
+
+| Flag (environment variable) | Purpose |
+| --- | --- |
+| `--ate-api-addr` (`ATE_API_ADDR`) | gRPC target of the control API. The connection always uses TLS. |
+| `--ate-api-ca-file` (`ATE_API_CA_FILE`), `--ate-api-server-name` (`ATE_API_SERVER_NAME`) | CA bundle and TLS server name of the control API. The defaults are the system roots and the target host. |
+| `--ate-api-tls-cert`, `--ate-api-tls-key` | Client certificate, for example a pod certificate of the signer `podidentity.podcert.ate.dev/identity`. Both flags can name one file that holds the key and the chain. |
+| `--ate-api-token-file` (`ATE_API_TOKEN_FILE`), `--ate-api-token-env` | ServiceAccount token with the audience `api.ate-system.svc`, as an alternative to the client certificate. The adapter reads the file on each call. `--ate-api-token-env` names a variable with a static token. |
+| `--ate-preconditions` | Default `true`: resume and suspend carry the actor version and UID, which needs Substrate v1.1. Substrate v1.0 refuses these fields, so set `false` there. Another client can then change the actor between the last read and the call. |
+| `--ate-preview-allowed` | Sends `ate-preview-allowed: true`, which opts in to preview features of the API. |
+| `--zone-map` | JSON object of atespace to policy zone. Actors of other atespaces are refused. |
+| `--human-admin-zones` | Zones that no actor or service can have. `human_operator` is always one of them. |
+| `--template-map` | JSON object of zone to actor template. `EnsureActor` with `<zone>/<name>` creates a missing actor from it. |
+| `--egress-policy-map` | JSON object of zone to Substrate `EgressPolicy`. The adapter applies it before each resume of an actor in the atespace of the template. `"rules": []` denies all egress. |
+| `--cluster-domain` | Domain that the adapter appends to `.svc` hostnames in egress policies. The default is `cluster.local`. |
+| `--resume-retry-timeout` | How long one resume waits for a free worker. The default is `90s`. |
+
+The adapter reads its server certificate, client CAs and control API certificates again for each new connection, so their rotation needs no restart.
+
+**Actor JWTs.** The adapter finds the key set through OIDC discovery at `--jwt-issuer` (`ACTOR_JWT_ISSUER`), or reads it from `--jwt-jwks-url` (`ACTOR_JWT_JWKS_URL`). `--jwt-ca-file` (`ACTOR_JWT_CA_FILE`) verifies the key server, and `--jwt-audience` (`ACTOR_JWT_AUDIENCE`) is the audience that actors request. It accepts ES256, ES384, RS256, RS384, RS512, ML-DSA-44, ML-DSA-65 and ML-DSA-87. ML-DSA keys use the `AKP` JWK type of RFC 9964 and need an issuer that publishes them; the built-in issuer of Substrate v1.1 signs with ECDSA or RSA. To require post-quantum signatures from such an issuer, set `--jwt-allowed-algs=ML-DSA-65`.
+
+**Router.** The default `--router-mode=header` returns `--router-base-url` (`ATENET_ROUTER_URL`) for each actor, and the mesh names the actor in a header. Configure the proxy for `atenet-router` as in [Route sandboxes through a shared mTLS router](ingress.md#route-sandboxes-through-a-shared-mtls-router):
+
+```yaml
+wedges:
+  ingress:
+    upstreamTargetHeader: ate-target-actor
+    upstreamTls:
+      enabled: true
+      caTrustBundle: { signerName: servicedns.podcert.ate.dev/identity }
+      clientPodCertificate: { enabled: true, signerName: podidentity.podcert.ate.dev/identity }
+```
+
+Add the SPIFFE ID of the mesh ServiceAccount, `spiffe://<trust-domain>/ns/<namespace>/sa/<name>`, to `atenetRouter.ingressAllowedSPIFFEIDs` in the Substrate chart. An empty list denies all ingress. `--router-mode=path` instead returns `<router-base-url>/actors/<actor-uid>` for a router that reads the path.
+
+**Service callers.** `--service-callers` maps `<namespace>/<serviceaccount>` to a zone for pods that are not actors. It needs `--service-token-audience`, `--kube-tokenreview-url`, `--kube-ca` and `--kube-bearer-file`, and that Kubernetes identity needs `create` on `tokenreviews`.
+
+**Compute samples.** `--meter-endpoint` sends the JSON samples on stdin to a TLS meter with the bearer token in `MESH_METER_AUTH_TOKEN`. `--meter-tls-ca` and `--meter-tls-server-name` verify the meter.
 
 ### Per-pod projected tokens for meter holders
 

@@ -10,8 +10,10 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY proto/mesh/v1/*.proto proto/mesh/v1/
+COPY proto/substrate/ateapi/v1/*.proto proto/substrate/ateapi/v1/
 RUN protoc -I proto --go_out=paths=source_relative:proto \
-        --go-grpc_out=paths=source_relative:proto proto/mesh/v1/*.proto
+        --go-grpc_out=paths=source_relative:proto \
+        proto/mesh/v1/*.proto proto/substrate/ateapi/v1/*.proto
 COPY adapters/substrate/ adapters/substrate/
 COPY adapters/kubernetes/ adapters/kubernetes/
 COPY adapters/meter/ adapters/meter/
