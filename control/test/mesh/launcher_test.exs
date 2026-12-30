@@ -238,7 +238,7 @@ defmodule Mesh.LauncherTest do
   end
 
   defp oauth_tx(login) do
-    assert [pair, " Path=/", " Max-Age=120", " Secure", " HttpOnly", " SameSite=Lax"] =
+    assert [pair, " Path=/", " Max-Age=600", " Secure", " HttpOnly", " SameSite=Lax"] =
              String.split(header(login, "set-cookie"), ";")
 
     assert pair =~ ~r/\A__Host-mesh-oauth-tx=[A-Za-z0-9_-]{43}\z/

@@ -8,6 +8,7 @@ defmodule Mesh.Ingress.Login do
   alias Mesh.{Keys, Principal, RouteSync}
 
   @max_ttl 30_000
+  @max_oauth_ttl 600_000
   @type_header "mesh-session+jwt"
   # The runtime adapter gives a service the group of its zone with this prefix.
   @service_group "mesh-zone:"
@@ -423,7 +424,8 @@ defmodule Mesh.Ingress.Login do
        owner: owner,
        group: group,
        pg: pg,
-       ttl: min(opts[:code_ttl_ms] || @max_ttl, @max_ttl)
+       ttl: min(opts[:code_ttl_ms] || @max_ttl, @max_ttl),
+       oauth_ttl: min(opts[:oauth_ttl_ms] || @max_oauth_ttl, @max_oauth_ttl)
      }}
   end
 
@@ -455,7 +457,8 @@ defmodule Mesh.Ingress.Login do
   def handle_call({:store, kind, data}, _, state) do
     token = state.owner <> "." <> random()
     key = {kind, token}
-    :ets.insert(state.table, {key, now() + state.ttl, data})
+    ttl = if kind == :oauth, do: state.oauth_ttl, else: state.ttl
+    :ets.insert(state.table, {key, now() + ttl, data})
     {:reply, {state.config.host, token}, state}
   end
 

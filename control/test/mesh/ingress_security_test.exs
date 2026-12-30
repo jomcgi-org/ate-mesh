@@ -33,6 +33,7 @@ defmodule Mesh.IngressSecurityTest do
          keys_server: keys,
          auth_host: "auth.example.org",
          code_ttl_ms: context[:ttl] || 60_000,
+         oauth_ttl_ms: context[:oauth_ttl] || 900_000,
          cookie_ttl_s: context[:cookie_ttl] || 300}
       )
 
@@ -260,7 +261,7 @@ defmodule Mesh.IngressSecurityTest do
     end
   end
 
-  test "OAuth has one fixed callback, one-time PKCE state and a 30 second upper bound", %{
+  test "OAuth has one fixed callback, one-time PKCE state and bounded TTLs", %{
     opts: opts
   } do
     assert {:ok, oauth} = Login.start_oauth(@id, "/original", opts)
@@ -280,7 +281,9 @@ defmodule Mesh.IngressSecurityTest do
 
     assert stored.nonce == oauth.nonce and stored.code_verifier == oauth.code_verifier
     assert {:error, :invalid_code} = Login.consume_oauth_state(oauth.state, opts)
-    assert :sys.get_state(opts[:ingress_login]).ttl == 30_000
+    state = :sys.get_state(opts[:ingress_login])
+    assert state.ttl == 30_000
+    assert state.oauth_ttl == 600_000
   end
 
   test "only one concurrent handoff succeeds, and route and signature bind the cookie", ctx do
@@ -348,12 +351,23 @@ defmodule Mesh.IngressSecurityTest do
            ]
   end
 
-  @tag ttl: 0
+  @tag ttl: 0, oauth_ttl: 0
   test "expired state and handoff cannot be consumed", %{opts: opts, principal: principal} do
     {:ok, code} = Login.issue_handoff_code(principal, @id, opts)
     assert {:error, :expired} = Login.exchange_handoff_code(code, @id, opts)
     {:ok, oauth} = Login.start_oauth(@id, "/", opts)
     assert {:error, :expired} = Login.consume_oauth_state(oauth.state, opts)
+  end
+
+  @tag ttl: 0, oauth_ttl: 600_000
+  test "OAuth state outlives the 30 second handoff code TTL", %{
+    opts: opts,
+    principal: principal
+  } do
+    {:ok, code} = Login.issue_handoff_code(principal, @id, opts)
+    assert {:error, :expired} = Login.exchange_handoff_code(code, @id, opts)
+    {:ok, oauth} = Login.start_oauth(@id, "/", opts)
+    assert {:ok, %{route_id: @id}} = Login.consume_oauth_state(oauth.state, opts)
   end
 
   @tag cookie_ttl: 0

@@ -44,7 +44,7 @@ defmodule Mesh.Ingress.Browser do
 
   @doc "The cookie that binds a pending sign-in on the auth host to its browser."
   def oauth_tx_cookie(token),
-    do: "#{@oauth_tx}=#{token}; Path=/; Max-Age=120; Secure; HttpOnly; SameSite=Lax"
+    do: "#{@oauth_tx}=#{token}; Path=/; Max-Age=600; Secure; HttpOnly; SameSite=Lax"
 
   def clear_oauth_tx_cookie,
     do: "#{@oauth_tx}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax"
