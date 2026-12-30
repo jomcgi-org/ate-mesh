@@ -70,3 +70,27 @@ child_path: "c"
 parent_path: "p"
 reason: "w"
 EOF_SAMPLE
+
+# Fields 1 to 6 keep their numbers. An absent memory peak was not measured,
+# and an explicit zero must survive.
+infra='\x08\x01\x10\x02\x18\x03\x20\x04\x28\x05\x32\x01p'
+check_wire InfraUsage "$infra" <<'EOF_SAMPLE'
+wall_sec: 1
+cpu_ms: 2
+memory_mib_sec: 3
+snapshot_mib: 4
+egress_bytes: 5
+pool_class: "p"
+EOF_SAMPLE
+check_wire InfraUsage "$infra"'\x38\x00' <<'EOF_SAMPLE'
+wall_sec: 1
+cpu_ms: 2
+memory_mib_sec: 3
+snapshot_mib: 4
+egress_bytes: 5
+pool_class: "p"
+memory_peak_mib: 0
+EOF_SAMPLE
+check_wire InfraUsage '\x38\x80\x04' <<'EOF_SAMPLE'
+memory_peak_mib: 512
+EOF_SAMPLE

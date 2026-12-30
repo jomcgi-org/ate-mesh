@@ -65,6 +65,8 @@ type ledger struct {
 	active       map[string]*reservation
 	events       map[string]*meshv1.UsageEvent
 	cpu          map[string]uint64
+	usage        map[string]infraUsageRollup
+	infra        *infraMetrics // Nil without a metrics listener.
 }
 
 var (
@@ -387,8 +389,25 @@ func validateEvents(events []*meshv1.UsageEvent) error {
 		if err := validateSubjects(event.Subjects); err != nil {
 			return err
 		}
+		if _, err := eventTenant(event.Subjects); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+func eventTenant(subjects []*meshv1.Subject) (string, error) {
+	tenant := ""
+	for _, s := range subjects {
+		if s.GetKind() != "tenant" {
+			continue
+		}
+		if tenant != "" && tenant != s.Id {
+			return "", status.Error(codes.InvalidArgument, "conflicting tenant subjects")
+		}
+		tenant = s.Id
+	}
+	return tenant, nil
 }
 
 // The repeated IDs preserve compatibility with clients that do not provide
@@ -587,7 +606,76 @@ func (l *ledger) record(events []*meshv1.UsageEvent) error {
 	return nil
 }
 
+// infraUsageRollup holds the raw usage of one activation. The JSON names are
+// the columns of mesh_meter_infra_usage. No unit here debits an account.
+type infraUsageRollup struct {
+	MaxCPUMs         uint64 `json:"max_cpu_ms"`
+	MaxMemoryMiBSec  uint64 `json:"max_memory_mib_sec"`
+	MaxWallSec       uint64 `json:"max_wall_sec"`
+	MaxEgressBytes   uint64 `json:"max_egress_bytes"`
+	MaxMemoryPeakMiB uint64 `json:"max_memory_peak_mib"`
+	SnapshotWallSec  uint64 `json:"snapshot_wall_sec"`
+	LastSnapshotMiB  uint64 `json:"last_snapshot_mib"`
+	PoolClass        string `json:"pool_class"`
+}
+
+func infraRollup(u *meshv1.InfraUsage) infraUsageRollup {
+	pool := u.PoolClass
+	if pool != "" && !opaque(pool) {
+		// Refusing the event would also refuse its settlement. PostgreSQL
+		// cannot store every string, so never keep the invalid one.
+		pool = unknownPool
+	}
+	return infraUsageRollup{
+		MaxCPUMs: u.CpuMs, MaxMemoryMiBSec: u.MemoryMibSec, MaxWallSec: u.WallSec,
+		MaxEgressBytes: u.EgressBytes, MaxMemoryPeakMiB: u.GetMemoryPeakMib(),
+		SnapshotWallSec: u.WallSec, LastSnapshotMiB: u.SnapshotMib, PoolClass: pool,
+	}
+}
+
+// merge gives the same result in any order of events. An activation runs in
+// one pool, so an empty class never replaces a known one, and the greater
+// name settles a conflict.
+func (r infraUsageRollup) merge(o infraUsageRollup) infraUsageRollup {
+	if o.SnapshotWallSec > r.SnapshotWallSec {
+		r.SnapshotWallSec, r.LastSnapshotMiB = o.SnapshotWallSec, o.LastSnapshotMiB
+	} else if o.SnapshotWallSec == r.SnapshotWallSec {
+		r.LastSnapshotMiB = max(r.LastSnapshotMiB, o.LastSnapshotMiB)
+	}
+	r.MaxCPUMs = max(r.MaxCPUMs, o.MaxCPUMs)
+	r.MaxMemoryMiBSec = max(r.MaxMemoryMiBSec, o.MaxMemoryMiBSec)
+	r.MaxWallSec = max(r.MaxWallSec, o.MaxWallSec)
+	r.MaxEgressBytes = max(r.MaxEgressBytes, o.MaxEgressBytes)
+	r.MaxMemoryPeakMiB = max(r.MaxMemoryPeakMiB, o.MaxMemoryPeakMiB)
+	r.PoolClass = max(r.PoolClass, o.PoolClass)
+	return r
+}
+
+func stripTenant(key string) string {
+	if _, rest, ok := strings.Cut(key, "/"); ok {
+		return rest
+	}
+	return key
+}
+
+func legacyActivationKey(event *meshv1.UsageEvent) string {
+	return url.QueryEscape(event.ActorUid) + ":" + url.QueryEscape(event.ActivationId)
+}
+
+func activationKey(event *meshv1.UsageEvent) (key, legacy string, hasTenant bool) {
+	legacy = legacyActivationKey(event)
+	tenant, _ := eventTenant(event.Subjects)
+	if tenant != "" {
+		// url.QueryEscape encodes slashes, so tenant-qualified keys cannot
+		// collide with unqualified legacy actor:activation keys.
+		return url.QueryEscape(tenant) + "/" + legacy, legacy, true
+	}
+	return legacy, legacy, false
+}
+
 func (l *ledger) insertEvents(events []*meshv1.UsageEvent) {
+	fresh := make(map[string]infraUsageRollup)
+	hasTenant := make(map[string]bool)
 	for _, event := range events {
 		id := event.UsageEventId
 		if l.events[id] != nil {
@@ -595,8 +683,21 @@ func (l *ledger) insertEvents(events []*meshv1.UsageEvent) {
 		}
 		l.events[id] = proto.CloneOf(event)
 		if infra := event.GetInfra(); infra != nil {
-			key := url.QueryEscape(event.ActorUid) + ":" + url.QueryEscape(event.ActivationId)
-			l.cpu[key] = max(l.cpu[key], infra.CpuMs)
+			key, _, tenanted := activationKey(event)
+			fresh[key] = fresh[key].merge(infraRollup(infra))
+			hasTenant[key] = tenanted
 		}
+	}
+	for key, rollup := range fresh {
+		prev := l.usage[key]
+		if !hasTenant[key] {
+			prev.MaxCPUMs = max(prev.MaxCPUMs, l.cpu[key])
+		}
+		next := prev.merge(rollup)
+		l.usage[key] = next
+		if !hasTenant[key] {
+			l.cpu[key] = max(l.cpu[key], next.MaxCPUMs)
+		}
+		l.infra.add(infraDelta{prev, next})
 	}
 }

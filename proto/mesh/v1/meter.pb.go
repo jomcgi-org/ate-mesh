@@ -807,13 +807,15 @@ func (x *TokenUsage) GetReasoningTokens() uint64 {
 }
 
 type InfraUsage struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	WallSec       uint64                 `protobuf:"varint,1,opt,name=wall_sec,json=wallSec,proto3" json:"wall_sec,omitempty"`
-	CpuMs         uint64                 `protobuf:"varint,2,opt,name=cpu_ms,json=cpuMs,proto3" json:"cpu_ms,omitempty"`
-	MemoryMibSec  uint64                 `protobuf:"varint,3,opt,name=memory_mib_sec,json=memoryMibSec,proto3" json:"memory_mib_sec,omitempty"`
-	SnapshotMib   uint64                 `protobuf:"varint,4,opt,name=snapshot_mib,json=snapshotMib,proto3" json:"snapshot_mib,omitempty"`
-	EgressBytes   uint64                 `protobuf:"varint,5,opt,name=egress_bytes,json=egressBytes,proto3" json:"egress_bytes,omitempty"`
-	PoolClass     string                 `protobuf:"bytes,6,opt,name=pool_class,json=poolClass,proto3" json:"pool_class,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	WallSec      uint64                 `protobuf:"varint,1,opt,name=wall_sec,json=wallSec,proto3" json:"wall_sec,omitempty"`
+	CpuMs        uint64                 `protobuf:"varint,2,opt,name=cpu_ms,json=cpuMs,proto3" json:"cpu_ms,omitempty"`
+	MemoryMibSec uint64                 `protobuf:"varint,3,opt,name=memory_mib_sec,json=memoryMibSec,proto3" json:"memory_mib_sec,omitempty"`
+	SnapshotMib  uint64                 `protobuf:"varint,4,opt,name=snapshot_mib,json=snapshotMib,proto3" json:"snapshot_mib,omitempty"`
+	EgressBytes  uint64                 `protobuf:"varint,5,opt,name=egress_bytes,json=egressBytes,proto3" json:"egress_bytes,omitempty"`
+	PoolClass    string                 `protobuf:"bytes,6,opt,name=pool_class,json=poolClass,proto3" json:"pool_class,omitempty"`
+	// Kernel high-water mark of the whole activation. Absent means not measured.
+	MemoryPeakMib *uint64 `protobuf:"varint,7,opt,name=memory_peak_mib,json=memoryPeakMib,proto3,oneof" json:"memory_peak_mib,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -888,6 +890,13 @@ func (x *InfraUsage) GetPoolClass() string {
 		return x.PoolClass
 	}
 	return ""
+}
+
+func (x *InfraUsage) GetMemoryPeakMib() uint64 {
+	if x != nil && x.MemoryPeakMib != nil {
+		return *x.MemoryPeakMib
+	}
+	return 0
 }
 
 type EmitUsageRequest struct {
@@ -1633,7 +1642,7 @@ const file_mesh_v1_meter_proto_rawDesc = "" +
 	"\finput_tokens\x18\x02 \x01(\x04R\vinputTokens\x12#\n" +
 	"\rcached_tokens\x18\x03 \x01(\x04R\fcachedTokens\x12#\n" +
 	"\routput_tokens\x18\x04 \x01(\x04R\foutputTokens\x12)\n" +
-	"\x10reasoning_tokens\x18\x05 \x01(\x04R\x0freasoningTokens\"\xc9\x01\n" +
+	"\x10reasoning_tokens\x18\x05 \x01(\x04R\x0freasoningTokens\"\x8a\x02\n" +
 	"\n" +
 	"InfraUsage\x12\x19\n" +
 	"\bwall_sec\x18\x01 \x01(\x04R\awallSec\x12\x15\n" +
@@ -1642,7 +1651,9 @@ const file_mesh_v1_meter_proto_rawDesc = "" +
 	"\fsnapshot_mib\x18\x04 \x01(\x04R\vsnapshotMib\x12!\n" +
 	"\fegress_bytes\x18\x05 \x01(\x04R\vegressBytes\x12\x1d\n" +
 	"\n" +
-	"pool_class\x18\x06 \x01(\tR\tpoolClass\"J\n" +
+	"pool_class\x18\x06 \x01(\tR\tpoolClass\x12+\n" +
+	"\x0fmemory_peak_mib\x18\a \x01(\x04H\x00R\rmemoryPeakMib\x88\x01\x01B\x12\n" +
+	"\x10_memory_peak_mib\"J\n" +
 	"\x10EmitUsageRequest\x126\n" +
 	"\fusage_events\x18\x01 \x03(\v2\x13.mesh.v1.UsageEventR\vusageEvents\"\x13\n" +
 	"\x11EmitUsageResponse\"\xec\x01\n" +
@@ -1794,6 +1805,7 @@ func file_mesh_v1_meter_proto_init() {
 		(*UsageEvent_Tokens)(nil),
 		(*UsageEvent_Infra)(nil),
 	}
+	file_mesh_v1_meter_proto_msgTypes[8].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

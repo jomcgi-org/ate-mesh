@@ -55,6 +55,7 @@ func newLedger(pct uint64) *ledger {
 		active:       make(map[string]*reservation),
 		events:       make(map[string]*meshv1.UsageEvent),
 		cpu:          make(map[string]uint64),
+		usage:        make(map[string]infraUsageRollup),
 	}
 }
 
@@ -74,6 +75,16 @@ func newServer(f fixture) (*server, error) {
 		}
 	}
 	return s, nil
+}
+
+// exportInfra must run before the server accepts calls.
+func (s *server) exportInfra(m *infraMetrics) {
+	switch store := s.store.(type) {
+	case *ledger:
+		store.infra = m
+	case *postgresStore:
+		store.infra = m
+	}
 }
 
 var unavailable = status.Error(codes.Unavailable, "ledger offline")
@@ -106,13 +117,14 @@ func (s *server) EmitUsage(ctx context.Context, req *meshv1.EmitUsageRequest) (*
 }
 
 type snapshot struct {
-	Balances           map[string]json.Number `json:"balances"`
-	TotalDebited       map[string]uint64      `json:"total_debited"`
-	UsageEventCount    int                    `json:"usage_event_count"`
-	UsageEventIDs      []string               `json:"usage_event_ids"`
-	JTISpent           map[string]uint64      `json:"jti_spent"`
-	InfraCPU           map[string]uint64      `json:"infra_cpu_by_activation"`
-	ActiveReservations int                    `json:"active_reservations"`
+	Balances           map[string]json.Number      `json:"balances"`
+	TotalDebited       map[string]uint64           `json:"total_debited"`
+	UsageEventCount    int                         `json:"usage_event_count"`
+	UsageEventIDs      []string                    `json:"usage_event_ids"`
+	JTISpent           map[string]uint64           `json:"jti_spent"`
+	InfraCPU           map[string]uint64           `json:"infra_cpu_by_activation"`
+	InfraUsage         map[string]infraUsageRollup `json:"infra_usage_by_activation"`
+	ActiveReservations int                         `json:"active_reservations"`
 }
 
 func (s *server) snapshot(ctx context.Context) (snapshot, error) {
@@ -170,7 +182,12 @@ func (l *ledger) snapshotAt(_ context.Context, now time.Time) (snapshot, error) 
 		UsageEventIDs:      make([]string, 0, len(l.events)),
 		JTISpent:           make(map[string]uint64),
 		InfraCPU:           maps.Clone(l.cpu),
+		InfraUsage:         maps.Clone(l.usage),
 		ActiveReservations: len(l.active),
+	}
+	for key, rollup := range l.usage {
+		legacy := stripTenant(key)
+		out.InfraCPU[legacy] = max(out.InfraCPU[legacy], rollup.MaxCPUMs)
 	}
 	for k, a := range l.accounts {
 		key := k.path + "|" + k.unit

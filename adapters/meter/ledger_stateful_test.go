@@ -258,6 +258,8 @@ type ledgerModel struct {
 	claims   map[string]*modelClaim
 	res      []*modelReservation
 	events   map[string]bool
+	infra    map[string][]*meshv1.InfraUsage // every accepted sample, by activation
+	totals   map[string]infraTotals          // the exported counters, by pool class
 	ids      int
 }
 
@@ -265,11 +267,69 @@ func newLedgerModel(cfg ledgerConfig) *ledgerModel {
 	m := &ledgerModel{
 		pct: cfg.pct, accounts: make(map[accountKey]*modelAccount),
 		claims: make(map[string]*modelClaim), events: make(map[string]bool),
+		infra: make(map[string][]*meshv1.InfraUsage), totals: newInfraMetrics(fuzzPools).snapshot(),
 	}
 	for _, spec := range cfg.accounts {
 		m.fund(spec)
 	}
 	return m
+}
+
+// Only the first two classes are on the allowlist of the metrics.
+var fuzzPools = []string{"large", "small"}
+
+// record accepts the unseen events of one committed batch. The counters grow
+// by the change of the complete rollup.
+func (m *ledgerModel) record(events []*meshv1.UsageEvent) {
+	before := make(map[string]infraUsageRollup)
+	for _, e := range events {
+		if m.events[e.UsageEventId] {
+			continue
+		}
+		m.events[e.UsageEventId] = true
+		if u := e.GetInfra(); u != nil {
+			key, _, _ := activationKey(e)
+			if _, ok := before[key]; !ok {
+				before[key] = m.rollup(key)
+			}
+			m.infra[key] = append(m.infra[key], u)
+		}
+	}
+	for key, prev := range before {
+		now := m.rollup(key)
+		pool := now.PoolClass
+		if pool == "" {
+			pool = "unspecified"
+		} else if !slices.Contains(fuzzPools, pool) {
+			pool = "unknown"
+		}
+		t := m.totals[pool]
+		t.cpuMs += now.MaxCPUMs - prev.MaxCPUMs
+		t.memoryMiBSec += now.MaxMemoryMiBSec - prev.MaxMemoryMiBSec
+		t.wallSec += now.MaxWallSec - prev.MaxWallSec
+		t.egressBytes += now.MaxEgressBytes - prev.MaxEgressBytes
+		m.totals[pool] = t
+	}
+}
+
+// rollup reads all samples of the activation again.
+func (m *ledgerModel) rollup(key string) infraUsageRollup {
+	var r infraUsageRollup
+	for _, u := range m.infra[key] {
+		r.MaxCPUMs = max(r.MaxCPUMs, u.CpuMs)
+		r.MaxMemoryMiBSec = max(r.MaxMemoryMiBSec, u.MemoryMibSec)
+		r.MaxWallSec = max(r.MaxWallSec, u.WallSec)
+		r.MaxEgressBytes = max(r.MaxEgressBytes, u.EgressBytes)
+		r.MaxMemoryPeakMiB = max(r.MaxMemoryPeakMiB, u.GetMemoryPeakMib())
+		r.PoolClass = max(r.PoolClass, u.PoolClass)
+	}
+	r.SnapshotWallSec = r.MaxWallSec
+	for _, u := range m.infra[key] {
+		if u.WallSec == r.MaxWallSec {
+			r.LastSnapshotMiB = max(r.LastSnapshotMiB, u.SnapshotMib)
+		}
+	}
+	return r
 }
 
 func (m *ledgerModel) next(prefix string) string {
@@ -580,9 +640,7 @@ func (m *ledgerModel) settle(r *modelReservation, q *meshv1.SettleRequest, now t
 	}
 	r.spent, r.seq = q.SpentUnits, q.SettleSeq
 	r.history = append(r.history, proto.CloneOf(q))
-	for _, e := range q.UsageEvents {
-		m.events[e.UsageEventId] = true
-	}
+	m.record(q.UsageEvents)
 	return nil
 }
 
@@ -947,14 +1005,31 @@ func (m *ledgerModel) resolve(cmd ledgerCmd, now time.Time) *ledgerCall {
 			call.fund.Strategy = []string{"bucket", "exact"}[rng.IntN(2)]
 		}
 	case opRecord:
-		e := &meshv1.UsageEvent{UsageEventId: m.next("e"), ActorUid: "a", ActivationId: fmt.Sprint("x", rng.IntN(2))}
-		e.Kind = &meshv1.UsageEvent_Infra{Infra: &meshv1.InfraUsage{CpuMs: rng.Uint64N(100)}}
-		if known := slices.Sorted(maps.Keys(m.events)); len(known) > 0 && rng.IntN(3) == 0 {
-			e.UsageEventId = known[rng.IntN(len(known))]
+		known := slices.Sorted(maps.Keys(m.events))
+		for range 1 + rng.IntN(3) {
+			e := &meshv1.UsageEvent{UsageEventId: m.next("e"), ActorUid: "a", ActivationId: fmt.Sprint("x", rng.IntN(2))}
+			e.Kind = &meshv1.UsageEvent_Infra{Infra: resolveInfra(rng)}
+			if len(known) > 0 && rng.IntN(3) == 0 {
+				e.UsageEventId = known[rng.IntN(len(known))]
+			}
+			known = append(known, e.UsageEventId) // A batch can repeat its own ID.
+			call.events = append(call.events, e)
 		}
-		call.events = []*meshv1.UsageEvent{e}
 	}
 	return call
+}
+
+// resolveInfra uses few wall clock values, so that snapshots often tie.
+func resolveInfra(rng *rand.Rand) *meshv1.InfraUsage {
+	u := &meshv1.InfraUsage{
+		CpuMs: rng.Uint64N(100), MemoryMibSec: rng.Uint64N(100), WallSec: rng.Uint64N(4),
+		EgressBytes: rng.Uint64N(100), SnapshotMib: rng.Uint64N(20),
+		PoolClass: []string{"", "small", "large", "other"}[rng.IntN(4)],
+	}
+	if rng.IntN(2) == 0 {
+		u.MemoryPeakMib = proto.Uint64(rng.Uint64N(50))
+	}
+	return u
 }
 
 func (m *ledgerModel) resolveReserve(rng *rand.Rand) *meshv1.ReserveRequest {
@@ -1046,6 +1121,10 @@ func (m *ledgerModel) resolveSettle(rng *rand.Rand, r *modelReservation, final b
 		if rng.IntN(3) == 0 {
 			e.Subjects = r.req.Subjects
 		}
+		if rng.IntN(3) == 0 {
+			e.ActorUid, e.ActivationId = "a", "x0"
+			e.Kind = &meshv1.UsageEvent_Infra{Infra: resolveInfra(rng)}
+		}
 		q.UsageEvents = append(q.UsageEvents, e)
 	}
 	for range rng.IntN(3) {
@@ -1114,6 +1193,7 @@ type ledgerWorld struct {
 	sweep func(time.Time) error
 	// PostgreSQL closes only the due leases that can block a reservation.
 	scoped  bool
+	metrics *infraMetrics
 	observe func() (observedLedger, error)
 	seen    map[string]int
 }
@@ -1121,6 +1201,8 @@ type ledgerWorld struct {
 func newLedgerWorld(name string, s *server, cfg ledgerConfig, seen map[string]int) *ledgerWorld {
 	w := &ledgerWorld{name: name, s: s, m: newLedgerModel(cfg), now: fuzzStart, seen: seen}
 	s.now = func() time.Time { return w.now }
+	w.metrics = newInfraMetrics(fuzzPools)
+	s.exportInfra(w.metrics)
 	return w
 }
 
@@ -1212,9 +1294,7 @@ func (w *ledgerWorld) step(call *ledgerCall) (string, error) {
 		if _, err := w.s.EmitUsage(ctx, &meshv1.EmitUsageRequest{UsageEvents: call.events}); err != nil {
 			return out, err
 		}
-		for _, e := range call.events {
-			w.m.events[e.UsageEventId] = true
-		}
+		w.m.record(call.events)
 	case opSnapshot:
 		got, err := w.s.snapshot(ctx)
 		if err != nil {
@@ -1234,6 +1314,9 @@ func (w *ledgerWorld) step(call *ledgerCall) (string, error) {
 		if err := w.settled(settled, settledBefore, settlement, ack, ackErr, got.res[settled.id]); err != nil {
 			return out, err
 		}
+	}
+	if totals := w.metrics.snapshot(); !maps.Equal(totals, w.m.totals) {
+		return out, fmt.Errorf("infra counters %+v, want %+v", totals, w.m.totals)
 	}
 	return out, w.m.check(got)
 }
@@ -1373,6 +1456,16 @@ func (m *ledgerModel) checkSnapshot(got snapshot) error {
 			want.ActiveReservations++
 		}
 	}
+	want.InfraUsage, want.InfraCPU = map[string]infraUsageRollup{}, map[string]uint64{}
+	for key := range m.infra {
+		r := m.rollup(key)
+		want.InfraUsage[key] = r
+		legacy := stripTenant(key)
+		want.InfraCPU[legacy] = max(want.InfraCPU[legacy], r.MaxCPUMs)
+	}
+	if !maps.Equal(got.InfraUsage, want.InfraUsage) || !maps.Equal(got.InfraCPU, want.InfraCPU) {
+		return fmt.Errorf("infra usage %+v and CPU %v, want %+v and %v", got.InfraUsage, got.InfraCPU, want.InfraUsage, want.InfraCPU)
+	}
 	if !maps.Equal(got.Balances, want.Balances) || !maps.Equal(got.TotalDebited, want.TotalDebited) ||
 		!maps.Equal(got.JTISpent, want.JTISpent) || got.ActiveReservations != want.ActiveReservations || got.UsageEventCount != len(m.events) {
 		return fmt.Errorf("snapshot %+v, want %+v and %d events", got, want, len(m.events))
@@ -1471,7 +1564,7 @@ func postgresWorlds(t *testing.T) openWorld {
 	p := s.store.(*postgresStore)
 	return func(cfg ledgerConfig, seen map[string]int) (*ledgerWorld, error) {
 		if _, err := p.db.Exec(`TRUNCATE mesh_meter_accounts, mesh_meter_jti_claims, mesh_meter_limits,
-			mesh_meter_reservations, mesh_meter_usage_events, mesh_meter_infra_cpu`); err != nil {
+			mesh_meter_reservations, mesh_meter_usage_events, mesh_meter_infra_cpu, mesh_meter_infra_usage`); err != nil {
 			return nil, err
 		}
 		p.bucketPct = cfg.pct
