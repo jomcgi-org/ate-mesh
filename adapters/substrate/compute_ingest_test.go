@@ -740,3 +740,24 @@ func TestUnboundFinalRetiresLeafAgainstDelayedSample(t *testing.T) {
 		t.Fatalf("other node sample = %+v, want accepted=1", r)
 	}
 }
+
+// Actors in atespaces outside this adapter's RBAC (e.g. non-mesh CI pools on
+// shared worker nodes) return PermissionDenied from GetActor. Treat them as
+// ambiguous without retrying, while keeping Unauthenticated/Unavailable as errors.
+func TestIngestTreatsPermissionDeniedAsAmbiguous(t *testing.T) {
+	x := newIngestTest(t)
+
+	x.lookup = func(context.Context, string) (ateActor, error) {
+		return ateActor{}, status.Error(codes.PermissionDenied, "caller lacks atespace access")
+	}
+	if r := x.send(x.sample(400)); r.Ambiguous != 1 || r.Error != 0 || len(r.Retry) != 0 {
+		t.Fatalf("permission denied = %+v, want ambiguous=1 without retry", r)
+	}
+
+	x.lookup = func(context.Context, string) (ateActor, error) {
+		return ateActor{}, status.Error(codes.Unauthenticated, "expired token")
+	}
+	if r := x.send(x.sample(401)); r.Error != 1 || len(r.Retry) != 1 || r.Retry[0] != 0 {
+		t.Fatalf("unauthenticated = %+v, want error=1 with retry=[0]", r)
+	}
+}

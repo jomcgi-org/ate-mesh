@@ -629,7 +629,7 @@ func (c *computeIngest) bind(key incarnationKey, s *RawComputeSample, found *act
 	if found == nil {
 		return nil, sampleError // the binding expired after resolve
 	}
-	if status.Code(found.err) == codes.NotFound {
+	if code := status.Code(found.err); code == codes.NotFound || code == codes.PermissionDenied {
 		return nil, sampleAmbiguous
 	}
 	if found.err != nil {
