@@ -133,6 +133,19 @@ jobs:
         run: |
           set -euo pipefail
           docker build -t ate-mesh-envoy:ci envoy-module
+          # Verify the distroless image loads the module as non-root UID 65532.
+          docker run --rm --user 65532:65532 ate-mesh-envoy:ci --mode validate --config-yaml '
+          bootstrap_extensions:
+            - name: envoy.bootstrap.dynamic_modules
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.bootstrap.dynamic_modules.v3.DynamicModuleBootstrapExtension
+                dynamic_module_config: {name: mesh_envoy, do_not_close: true}
+                extension_name: mesh_control
+                extension_config:
+                  "@type": type.googleapis.com/google.protobuf.Struct
+                  value: {control_socket: /run/mesh-envoy/control.sock}
+          static_resources: {}
+          '
           mkdir -p "${RUNNER_TEMP}/module"
           id="$(docker create ate-mesh-envoy:ci)"
           docker cp "${id}:/usr/lib/envoy/libmesh_envoy.so" "${RUNNER_TEMP}/module/"

@@ -47,9 +47,11 @@ RUN cc -shared -o /libmesh_envoy.so \
         -Wl,--whole-archive target/release/libmesh_envoy.a -Wl,--no-whole-archive \
         -static-libgcc -Wl,--as-needed -lm -lc \
     && readelf -d /libmesh_envoy.so >/tmp/dynamic \
-    && if grep -E 'libgcc_s|libstdc' /tmp/dynamic; then exit 1; fi
+    && if grep -E 'libgcc_s|libstdc' /tmp/dynamic; then exit 1; fi \
+    && install -d -m 0755 /out/usr/lib/envoy \
+    && install -m 0644 /libmesh_envoy.so /out/usr/lib/envoy/libmesh_envoy.so
 
 # The entry point, the command and the user are those of the base image.
 FROM envoyproxy/envoy:distroless-v${ENVOY_VERSION}
 ENV ENVOY_DYNAMIC_MODULES_SEARCH_PATH=/usr/lib/envoy
-COPY --from=build --chmod=0644 /libmesh_envoy.so /usr/lib/envoy/libmesh_envoy.so
+COPY --from=build /out/usr/lib/envoy /usr/lib/envoy
